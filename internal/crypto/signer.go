@@ -1,8 +1,10 @@
 package crypto
 
 import (
+	stdcrypto "crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -12,12 +14,9 @@ import (
 	"log/slog"
 )
 
-// Signer signs JWT signing inputs with an asymmetric key. The private key
-// never leaves the Signer (or the regional HSM behind it). Sign hashes the
-// input with SHA-256 internally (ES256 = ECDSA-P256-SHA256).
+// Signer signs JWT signing inputs with the asymmetric JWS algorithm in PublicJWK().Alg.
 type Signer interface {
-	// Sign signs signingInput (the JWT header.payload bytes) and returns the
-	// raw ES256 signature: R‖S, each left-padded to 32 bytes (RFC 7518 §3.4).
+	// Sign signs the raw JWT header.payload and returns the JWS signature bytes.
 	Sign(signingInput []byte) ([]byte, error)
 	// KeyID returns the RFC 7638 JWK Thumbprint of the signing key.
 	KeyID() string
@@ -35,16 +34,38 @@ type PrivateKeyExporter interface {
 	PrivateKeyDER() ([]byte, error)
 }
 
-// JWK is a JSON Web Key (RFC 7517) for an EC P-256 signing key.
-// X and Y are base64url-encoded, 32-byte-padded big-endian coordinates.
+// JWK is a public signing key in the EC or AKP format.
 type JWK struct {
 	Kty string `json:"kty"`
-	Crv string `json:"crv"`
+	Crv string `json:"crv,omitempty"`
 	Kid string `json:"kid"`
-	X   string `json:"x"`
-	Y   string `json:"y"`
+	X   string `json:"x,omitempty"`
+	Y   string `json:"y,omitempty"`
 	Use string `json:"use"`
 	Alg string `json:"alg"`
+	Pub string `json:"pub,omitempty"`
+}
+
+// SigningPublicKey validates the JWK type and parses the key for its advertised algorithm.
+func (j JWK) SigningPublicKey() (stdcrypto.PublicKey, error) {
+	switch j.Alg {
+	case SigningES256:
+		if j.Kty != "EC" || j.Crv != "P-256" || j.Pub != "" {
+			return nil, fmt.Errorf("crypto: invalid ES256 JWK")
+		}
+		return j.ToPublicKey()
+	case SigningMLDSA44:
+		if j.Kty != "AKP" || j.Crv != "" || j.X != "" || j.Y != "" {
+			return nil, fmt.Errorf("crypto: invalid ML-DSA-44 JWK")
+		}
+		raw, err := base64.RawURLEncoding.Strict().DecodeString(j.Pub)
+		if err != nil {
+			return nil, fmt.Errorf("crypto: ML-DSA-44 JWK public key: %w", err)
+		}
+		return mldsa.NewPublicKey(mldsa.MLDSA44(), raw)
+	default:
+		return nil, fmt.Errorf("crypto: unsupported signing algorithm %q", j.Alg)
+	}
 }
 
 // ToPublicKey reconstructs the *ecdsa.PublicKey from the JWK. It returns an

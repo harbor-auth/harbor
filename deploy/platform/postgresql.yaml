@@ -87,11 +87,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: postgresql
-          image: postgres:16.15-bookworm@sha256:bb3e1a57e5407e0a5280b4211980a5e537f4abd234a87014ac979849a78dd825
+          image: postgres:18.4-trixie@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
           imagePullPolicy: IfNotPresent
           args:
             - -c
             - ssl=on
+            - -c
+            - ssl_min_protocol_version=TLSv1.3
+            - -c
+            - ssl_groups=X25519MLKEM768
             - -c
             - ssl_cert_file=/etc/postgresql/tls/tls.crt
             - -c

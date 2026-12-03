@@ -21,7 +21,7 @@ We **never** unilaterally reset an account. Recovery requires **possession + kno
 
 ## 7.3 Key management
 
-- **Regional KMS/HSM** holds KEKs and token-**signing** keys. Signing keys are asymmetric (ES256/EdDSA); private key never leaves the HSM boundary.
+- **Regional KMS/HSM** holds KEKs and token-**signing** keys. Signing keys are asymmetric. The production issuer uses ML-DSA-44 with an OpenBao-wrapped signing key held in process memory. HSM-backed signing keeps the private key within the HSM boundary.
 - **Rotation with overlap**: publish new `kid` in JWKS, sign new tokens with it, keep old public key until all old tokens expire.
 - **Per-user DEKs** wrapped by regional KEK; enables crypto-shred.
 

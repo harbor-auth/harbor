@@ -39,10 +39,30 @@
         let
           pkgs = import nixpkgs { inherit system; };
 
-        # Patched kin-openapi requires Go 1.26. Use the supported channel's
-        # compiler and linter; the old Go 1.25 linter cannot analyze this module.
-        goToolchain = pkgs.go_1_26;
-        golangciLint = pkgs.golangci-lint;
+        # Native ML-DSA signing and WebAuthn verification require Go 1.27.
+        goToolchain = pkgs.go_1_27;
+        # The nixpkgs revision carries v2.12, whose export-data reader predates Go 1.27.
+        golangciLint = pkgs.stdenvNoCC.mkDerivation rec {
+          pname = "golangci-lint";
+          version = "2.15.0";
+          src = pkgs.fetchurl {
+            url = "https://github.com/golangci/golangci-lint/releases/download/v${version}/golangci-lint-${version}-${platform}.tar.gz";
+            sha256 = {
+              x86_64-linux = "9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea";
+              aarch64-linux = "b4d8f17068b35ee6060cc2f69a16fb48740d706fbba81661c318649c114a6998";
+              x86_64-darwin = "767b899a28285e88ded2823d5dcc4bc5ef681173eb2d80f029a7b17ee4ece3b8";
+              aarch64-darwin = "d1e409481a8ca846c4bc97e781eb5cb1bd5c23353a0b3977a1cbda1b1b6447d5";
+            }.${system};
+          };
+          dontBuild = true;
+          installPhase = "install -Dm755 golangci-lint $out/bin/golangci-lint";
+        };
+        platform = {
+          x86_64-linux = "linux-amd64";
+          aarch64-linux = "linux-arm64";
+          x86_64-darwin = "darwin-amd64";
+          aarch64-darwin = "darwin-arm64";
+        }.${system};
 
         # sqlc is pinned to v1.30.0 explicitly rather than taken from the
         # channel. This prevents codegen drift
@@ -78,7 +98,7 @@
         # hints. Every tool the fail-closed Makefile requires lives here.
         toolchain = [
           goToolchain
-          golangciLint                  # @validate: lint (rebuilt with goToolchain, see above)
+          golangciLint                  # @validate: lint (Go 1.27 compatible)
           sqlcPinned                    # @codegen: sqlc generate — pinned to v1.30.0 (see above)
           pkgs.oapi-codegen             # @codegen: OpenAPI -> Go stubs
           pkgs.buf                      # @codegen/@validate: proto gen + lint

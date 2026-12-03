@@ -22,6 +22,7 @@ func BuildJWKS(signers []crypto.Signer) openapi.JWKSet {
 			Y:   j.Y,
 			Use: j.Use,
 			Alg: j.Alg,
+			Pub: j.Pub,
 		})
 	}
 	return openapi.JWKSet{Keys: keys}

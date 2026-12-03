@@ -34,6 +34,7 @@ docs/plans/         → future WHAT — intent not yet built
 | [hippo-usage](features/hippo-usage.md) | implemented | §1.9 | `.agents/hippo.md`, `.agents/hippo.ts` | 2026-07-08 |
 | [agentic-foundations](features/agentic-foundations.md) | implemented | §1.9, §A.8 | `invariants/`, `tools/`, `.github/`, `flake.nix` | 2026-07-08 |
 | [real-token-issuance](features/real-token-issuance.md) | implemented | §3.3, §3.4, §7.3 | `internal/crypto/`, `internal/oidc/`, `internal/oidcapi/` | 2026-07-20 |
+| [post-quantum](features/post-quantum.md) | implemented in source | §7.3 | `internal/crypto/`, `internal/transporttls/`, `deploy/` | 2026-12-03 |
 | [signing-key-rotation](features/signing-key-rotation.md) | implemented | §7.3, §3.5, §3.3 | `internal/crypto/`, `internal/oidcapi/`, `cmd/harbor-hot/` | 2026-07-20 |
 | [revocation-outbox](features/revocation-outbox.md) | implemented | §3.5, §10 | `internal/oidc/`, `internal/clients/`, `db/migrations/` | 2026-07-20 |
 | [grant-id-fk](features/grant-id-fk.md) | implemented | §3.5, §10, §11.3 | `db/migrations/`, `internal/clients/`, `internal/oidc/` | 2026-07-20 |

@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -39,6 +40,7 @@ import (
 	"github.com/harbor-auth/harbor/internal/relay"
 	"github.com/harbor-auth/harbor/internal/signup"
 	"github.com/harbor-auth/harbor/internal/telemetry"
+	"github.com/harbor-auth/harbor/internal/transporttls"
 	"github.com/harbor-auth/harbor/internal/webauthn"
 	"github.com/harbor-auth/harbor/web"
 )
@@ -359,7 +361,29 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		// minted by one must be redeemable by the other.
 		ssoLoginCodes := cloudapi.NewRedisLoginCodeStore(redisClient)
 		userSessionsHandler := cloudapi.NewUserSessionsHandler(cloudStore, subjectHasher, ssoLoginCodes, string(reg))
-		cloudKeysHandler := cloudapi.NewKeysHandler(cloudVerifier, cloudHotInternalURL, cloudHotProxyToken, nil)
+		var hotClient *http.Client
+		if ca := os.Getenv("HARBOR_HOT_CA_FILE"); ca != "" {
+			if !strings.HasPrefix(cloudHotInternalURL, "https://") {
+				return errors.New("HARBOR_HOT_CA_FILE requires an HTTPS HARBOR_HOT_INTERNAL_URL")
+			}
+			roots, err := transporttls.PrivateRoots(ca)
+			if err != nil {
+				return fmt.Errorf("harbor-hot proxy TLS: %w", err)
+			}
+			tlsConfig := &tls.Config{RootCAs: roots}
+			transporttls.RequireHybrid(tlsConfig)
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.Proxy = nil
+			tr.TLSClientConfig = tlsConfig
+			hotClient = &http.Client{
+				Transport: tr,
+				Timeout:   10 * time.Second,
+				CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+		}
+		cloudKeysHandler := cloudapi.NewKeysHandler(cloudVerifier, cloudHotInternalURL, cloudHotProxyToken, hotClient)
 		registerCloudAPIRoutes(mux, cloudVerifier, cloudStore, cloudClientStore, userSessionsHandler, cloudKeysHandler, newCloudAPILimiters(redisClient, logger))
 
 		// GET /login/sso is registered INSIDE this same gate: with cloud

@@ -3,6 +3,13 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
+  HARBOR_POSTGRES_REQUIRE_HYBRID_TLS: {{ .Values.global.postgresTLS.requireHybridTLS | quote }}
+  {{- if .Values.global.redisTLS.secretName }}
+  HARBOR_REDIS_CA_FILE: /var/run/secrets/redis-tls/ca.crt
+  {{- end }}
+  {{- if .Values.global.serviceTLS.enabled }}
+  HARBOR_SERVICE_TLS_DIR: /var/run/secrets/harbor-service-tls
+  {{- end }}
   name: {{ include "harbor.fullname" . }}-hot-config
   namespace: {{ .Release.Namespace }}
   labels:
@@ -14,6 +21,7 @@ data:
   {{- if eq .Values.userDEK.provider "openbao" }}
   USER_DEK_KEY_MAP: {{ required "userDEK.keyMap is required for OpenBao user data" .Values.userDEK.keyMap | quote }}
   {{- end }}
+  OIDC_SIGNING_ALGORITHM: {{ .Values.hot.signingAlgorithm | default "ES256" | quote }}
   PORT: {{ .Values.hot.port | quote }}
   # ISSUER anchors the OIDC discovery document. MUST be the public HTTPS URL
   # clients reach (matches the Ingress host).
@@ -31,6 +39,7 @@ data:
   OPENBAO_ADDR: {{ required "hot.kms.openbao.address is required for OpenBao" .Values.hot.kms.openbao.address | quote }}
   OPENBAO_KUBERNETES_ROLE: {{ required "hot.kms.openbao.kubernetesRole is required for OpenBao" .Values.hot.kms.openbao.kubernetesRole | quote }}
   OPENBAO_TOKEN_PATH: "/var/run/secrets/openbao/token"
+  OPENBAO_REQUIRE_HYBRID_TLS: {{ .Values.hot.kms.openbao.requireHybridTLS | default false | quote }}
   OPENBAO_CACERT: "/var/run/secrets/openbao-ca/ca.crt"
   OPENBAO_TRANSIT_MOUNT: {{ .Values.hot.kms.openbao.transitMount | default "transit" | quote }}
   {{- end }}

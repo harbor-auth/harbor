@@ -142,7 +142,7 @@ func (s *DBRotationStore) Retire(ctx context.Context, kid string) error {
 
 // jwkToPublicKeyDER converts a JWK to DER-encoded public key bytes.
 func jwkToPublicKeyDER(jwk JWK) ([]byte, error) {
-	pub, err := jwk.ToPublicKey()
+	pub, err := jwk.SigningPublicKey()
 	if err != nil {
 		return nil, fmt.Errorf("convert JWK to public key: %w", err)
 	}

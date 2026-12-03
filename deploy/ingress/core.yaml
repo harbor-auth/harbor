@@ -24,6 +24,12 @@ spec:
       enabled: false
     api:
       dashboard: false
+    volumes:
+      - name: harbor-origin-tls
+        mountPath: /etc/harbor-tls
+        type: configMap
+    additionalArguments:
+      - --providers.file.filename=/etc/harbor-tls/options.yaml
     providers:
       kubernetesCRD:
         enabled: false
@@ -65,6 +71,18 @@ spec:
     rbac:
       enabled: false
     extraObjects:
+    - apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: harbor-origin-tls
+      data:
+        options.yaml: |
+          tls:
+            options:
+              default:
+                minVersion: VersionTLS13
+                curvePreferences:
+                  - X25519MLKEM768
     - kind: ClusterRole
       apiVersion: rbac.authorization.k8s.io/v1
       metadata:

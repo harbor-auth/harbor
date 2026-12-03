@@ -20,7 +20,7 @@ volumes:
 
 services:
   mail-cert:
-    image: golang:1.26
+    image: golang:1.27.3
     entrypoint: ["sh", "-ec"]
     command:
       - >-
@@ -133,7 +133,7 @@ services:
         condition: service_healthy
 
   harbor-hot:
-    image: golang:1.26.10
+    image: golang:1.27.3
     working_dir: /src
     command: ["go", "run", "./cmd/harbor-hot"]
     environment:
@@ -166,7 +166,7 @@ services:
       start_period: 120s
 
   harbor-mgmt:
-    image: golang:1.26.10
+    image: golang:1.27.3
     working_dir: /src
     command: ["go", "run", "./cmd/harbor-mgmt"]
     environment:

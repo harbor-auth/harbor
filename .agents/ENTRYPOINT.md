@@ -32,7 +32,7 @@ docs/plans/        → future WHAT — intent not yet built
 
 The security/privacy invariants are **executable**, not prose — see [`invariants/registry.yaml`](../invariants/registry.yaml) (each entry maps a §A.8/§11.7 non-negotiable to the test that enforces it; the meta-test fails the build if any invariant lacks a live, tagged test).
 
-- **Asymmetric-only signing** — ES256/EdDSA only; reject `alg:none` and any HS/symmetric fallback (`INV-SIGN-ASYM-ONLY`, §3.3/§7.3).
+- **Asymmetric-only signing** — ML-DSA-44 or ES256; reject `alg:none` and any HS/symmetric fallback (`INV-SIGN-ASYM-ONLY`, §3.3/§7.3).
 - **PKCE S256 mandatory** for every client; `plain` rejected (`INV-PKCE-MANDATORY`, §11.2/§11.7).
 - **Exact `redirect_uri` match** against a pre-registered allowlist; never act on an unvalidated redirect (`INV-REDIRECT-EXACT`, §11.7).
 - **Single-use, short-TTL authorization codes**; reuse ⇒ `invalid_grant` (`INV-CODE-SINGLE-USE`, §3.5/§11.7).

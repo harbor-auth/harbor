@@ -71,7 +71,10 @@ func (s *Service) BeginRegistration(ctx context.Context, userID []byte) (*protoc
 	if err != nil {
 		return nil, "", err
 	}
-	options, session, err := s.wa.BeginRegistration(user, gowebauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired))
+	options, session, err := s.wa.BeginRegistration(user,
+		gowebauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
+		gowebauthn.WithCredentialParameters(gowebauthn.CredentialParametersPQCRecommendedL3()),
+	)
 	if err != nil {
 		return nil, "", err
 	}

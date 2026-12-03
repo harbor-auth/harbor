@@ -40,10 +40,11 @@ type TokenAuditRecorder interface {
 
 // Server implements openapi.ServerInterface for the harbor-hot binary.
 type Server struct {
-	issuer    string
-	svc       *oidc.Service
-	jwksBytes []byte
-	keys      crypto.SigningKeySource
+	issuer           string
+	svc              *oidc.Service
+	jwksBytes        []byte
+	keys             crypto.SigningKeySource
+	signingAlgorithm openapi.OpenIDProviderMetadataIdTokenSigningAlgValuesSupported
 	// signers are the public signing keys used to verify inbound access tokens
 	// on the /userinfo endpoint. The first is the active signer; additional
 	// entries support rotation overlap (§7.3).
@@ -88,7 +89,8 @@ type Config struct {
 
 	// Issuer is this region's OIDC issuer URL (docs/DESIGN.md §3.4), e.g.
 	// https://eu.harbor.id. It anchors every endpoint in the discovery document.
-	Issuer string
+	Issuer           string
+	SigningAlgorithm string
 	// Service runs the /authorize + /token flow logic. May be nil for the
 	// discovery-only tests, which never exercise those endpoints.
 	Service *oidc.Service
@@ -186,29 +188,37 @@ func New(cfg Config) *Server {
 	if logoutVerifier == nil {
 		logoutVerifier = jwtVerifier
 	}
+	signingAlgorithm := cfg.SigningAlgorithm
+	if signingAlgorithm == "" && len(cfg.Signers) != 0 && cfg.Signers[0] != nil {
+		signingAlgorithm = cfg.Signers[0].PublicJWK().Alg
+	}
+	if signingAlgorithm == "" {
+		signingAlgorithm = crypto.SigningES256
+	}
 
 	return &Server{
-		userInfoSource: cfg.UserInfoSource,
-		issuer:         cfg.Issuer,
-		svc:            cfg.Service,
-		jwksBytes:      jwksBytes,
-		keys:           cfg.Keys,
-		signers:        cfg.Signers,
-		bffSessions:    cfg.BFFSessions,
-		loginURL:       parsedLoginURL,
-		bffSessionTTL:  ttl,
-		rotator:        cfg.Rotator,
-		revoked:        cfg.RevokedJTIStore,
-		filter:         cfg.RevocationFilter,
-		publisher:      cfg.RevocationPublisher,
-		revChannel:     channel,
-		introspector:   introspector,
-		jwtVerifier:    jwtVerifier,
-		logoutVerifier: logoutVerifier,
-		grants:         cfg.Grants,
-		clients:        cfg.Clients,
-		sessionRevoker: cfg.SessionRevoker,
-		auditRecorder:  cfg.AuditRecorder,
+		userInfoSource:   cfg.UserInfoSource,
+		issuer:           cfg.Issuer,
+		svc:              cfg.Service,
+		jwksBytes:        jwksBytes,
+		keys:             cfg.Keys,
+		signingAlgorithm: openapi.OpenIDProviderMetadataIdTokenSigningAlgValuesSupported(signingAlgorithm),
+		signers:          cfg.Signers,
+		bffSessions:      cfg.BFFSessions,
+		loginURL:         parsedLoginURL,
+		bffSessionTTL:    ttl,
+		rotator:          cfg.Rotator,
+		revoked:          cfg.RevokedJTIStore,
+		filter:           cfg.RevocationFilter,
+		publisher:        cfg.RevocationPublisher,
+		revChannel:       channel,
+		introspector:     introspector,
+		jwtVerifier:      jwtVerifier,
+		logoutVerifier:   logoutVerifier,
+		grants:           cfg.Grants,
+		clients:          cfg.Clients,
+		sessionRevoker:   cfg.SessionRevoker,
+		auditRecorder:    cfg.AuditRecorder,
 	}
 }
 
