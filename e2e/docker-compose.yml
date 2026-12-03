@@ -139,6 +139,7 @@ services:
     environment:
       <<: *harbor-dependencies
       PORT: "8080"
+      OIDC_SIGNING_ALGORITHM: ${HARBOR_E2E_SIGNING_ALGORITHM:-ES256}
       ISSUER: http://localhost:8080
       REGION: EU
       LOGIN_URL: http://localhost:8081/login
