@@ -7,6 +7,18 @@ metadata:
   labels:
     {{- include "harbor.mgmt.labels" . | nindent 4 }}
 data:
+  HARBOR_POSTGRES_REQUIRE_HYBRID_TLS: {{ .Values.global.postgresTLS.requireHybridTLS | quote }}
+  {{- if .Values.global.redisTLS.secretName }}
+  HARBOR_REDIS_CA_FILE: /var/run/secrets/redis-tls/ca.crt
+  {{- end }}
+  {{- if .Values.global.serviceTLS.enabled }}
+  HARBOR_SERVICE_TLS_DIR: /var/run/secrets/harbor-service-tls
+  HARBOR_HOT_CA_FILE: /var/run/secrets/harbor-service-tls/ca.crt
+  {{- if .Values.mgmt.cloudIntegration.enabled }}
+  HARBOR_PUBLIC_TLS_DIR: /var/run/secrets/harbor-public-tls
+  HARBOR_PUBLIC_TLS_NAME: {{ .Values.ingress.host | quote }}
+  {{- end }}
+  {{- end }}
   USER_DEK_PROVIDER: {{ .Values.userDEK.provider | quote }}
   USER_DEK_LEGACY_READ_ENABLED: {{ .Values.userDEK.legacyReadEnabled | quote }}
   USER_DEK_WRITE_EXTERNAL_ENABLED: {{ .Values.userDEK.writeExternalEnabled | quote }}
@@ -24,6 +36,7 @@ data:
   OPENBAO_ADDR: {{ required "hot.kms.openbao.address is required for user DEKs" .Values.hot.kms.openbao.address | quote }}
   OPENBAO_KUBERNETES_ROLE: {{ required "userDEK.mgmtRole is required" .Values.userDEK.mgmtRole | quote }}
   OPENBAO_TOKEN_PATH: "/var/run/secrets/openbao/token"
+  OPENBAO_REQUIRE_HYBRID_TLS: {{ .Values.hot.kms.openbao.requireHybridTLS | default false | quote }}
   OPENBAO_CACERT: "/var/run/secrets/openbao-ca/ca.crt"
   OPENBAO_TRANSIT_MOUNT: {{ .Values.hot.kms.openbao.transitMount | default "transit" | quote }}
   {{- end }}
@@ -60,7 +73,7 @@ data:
   # harbor-hot's cluster-internal Service DNS name. Non-secret, so it lives
   # here rather than in the Secret. Only read when CLOUD_INTEGRATION_ENABLED
   # is "true".
-  HARBOR_HOT_INTERNAL_URL: http://{{ include "harbor.fullname" . }}-hot.{{ .Release.Namespace }}.svc.cluster.local
+  HARBOR_HOT_INTERNAL_URL: {{ ternary "https" "http" .Values.global.serviceTLS.enabled }}://{{ include "harbor.fullname" . }}-hot.{{ .Release.Namespace }}.svc.cluster.local
   # Same-origin path GET /login/sso redirects to after a successful
   # corporate-SSO handoff (cmd/harbor-mgmt/sso.go). Non-secret. Only read
   # when CLOUD_INTEGRATION_ENABLED is "true".

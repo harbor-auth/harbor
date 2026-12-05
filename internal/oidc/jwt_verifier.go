@@ -5,6 +5,7 @@ package oidc
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -54,7 +55,7 @@ type RevokedJTIChecker interface {
 // (target: 1 in 1,000,000 with default configuration).
 type JWTVerifier struct {
 	keys           crypto.SigningKeySource
-	pubKeys        map[string]*ecdsa.PublicKey
+	pubKeys        map[string]any
 	filter         RevocationFilter
 	revokedChecker RevokedJTIChecker // nil = skip DB introspection (test mode)
 	expectedIssuer string            // "" = do not enforce issuer coherence
@@ -105,13 +106,13 @@ func NewJWTVerifier(cfg JWTVerifierConfig) (*JWTVerifier, error) {
 	if len(signers) == 0 && cfg.Signer != nil {
 		signers = []crypto.Signer{cfg.Signer}
 	}
-	pubKeys := make(map[string]*ecdsa.PublicKey, len(signers))
+	pubKeys := make(map[string]any, len(signers))
 	for _, signer := range signers {
 		if signer == nil {
 			continue
 		}
 		jwk := signer.PublicJWK()
-		pubKey, err := jwk.ToPublicKey()
+		pubKey, err := jwk.SigningPublicKey()
 		if err != nil {
 			return nil, fmt.Errorf("jwt verifier: extract public key: %w", err)
 		}
@@ -179,7 +180,7 @@ func (v *JWTVerifier) verify(ctx context.Context, token string, policy verificat
 	if err := json.Unmarshal(header, &h); err != nil {
 		return nil, fmt.Errorf("%w: invalid header", ErrTokenInvalid)
 	}
-	if h.Alg != "ES256" {
+	if h.Alg != crypto.SigningES256 && h.Alg != crypto.SigningMLDSA44 {
 		return nil, fmt.Errorf("%w: unsupported algorithm %s", ErrTokenInvalid, h.Alg)
 	}
 	if h.Kid == "" || (policy.tokenType != "" && h.Typ != policy.tokenType) {
@@ -196,7 +197,7 @@ func (v *JWTVerifier) verify(ctx context.Context, token string, policy verificat
 		pubKey = nil
 		for _, signer := range snapshot.AllSigners() {
 			if signer.KeyID() == h.Kid {
-				pubKey, err = signer.PublicJWK().ToPublicKey()
+				pubKey, err = signer.PublicJWK().SigningPublicKey()
 				if err != nil {
 					return nil, err
 				}
@@ -212,7 +213,7 @@ func (v *JWTVerifier) verify(ctx context.Context, token string, policy verificat
 		return nil, fmt.Errorf("%w: invalid format", ErrTokenInvalid)
 	}
 	signingInput := parts[0] + "." + parts[1]
-	if !verifyES256Signature(pubKey, []byte(signingInput), sig) {
+	if !verifyJWTSignature(h.Alg, pubKey, []byte(signingInput), sig) {
 		return nil, fmt.Errorf("%w: signature verification failed", ErrTokenInvalid)
 	}
 
@@ -366,6 +367,17 @@ func (c *DBRevokedJTIChecker) IsRevoked(ctx context.Context, jti string) (bool, 
 		return false, err
 	}
 	return found, nil
+}
+
+func verifyJWTSignature(alg string, publicKey any, input, signature []byte) bool {
+	switch key := publicKey.(type) {
+	case *ecdsa.PublicKey:
+		return alg == crypto.SigningES256 && verifyES256Signature(key, input, signature)
+	case *mldsa.PublicKey:
+		return alg == crypto.SigningMLDSA44 && mldsa.Verify(key, input, signature, nil) == nil
+	default:
+		return false
+	}
 }
 
 // verifyES256Signature verifies an ES256 (ECDSA P-256 SHA-256) signature.

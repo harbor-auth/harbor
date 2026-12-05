@@ -553,7 +553,7 @@ components:
       bearerFormat: JWT
       description: >-
         Bearer access token obtained from the /token endpoint. The token is a
-        signed JWT (ES256) containing the pairwise `sub` (PPID).
+        signed JWT containing the pairwise `sub` (PPID).
   schemas:
     OpenIDProviderMetadata:
       type: object
@@ -618,11 +618,11 @@ components:
           example: ["pairwise"]
         id_token_signing_alg_values_supported:
           type: array
-          description: Asymmetric signing only; `none`/HS* are rejected (DESIGN §7). Only ES256 is emitted.
+          description: Asymmetric signing algorithm used by this issuer (DESIGN §7).
           items:
             type: string
-            enum: ["ES256"]
-          example: ["ES256"]
+            enum: ["ES256", "ML-DSA-44"]
+          example: ["ML-DSA-44"]
         grant_types_supported:
           type: array
           description: >-
@@ -729,42 +729,45 @@ components:
     JWK:
       type: object
       description: >-
-        JSON Web Key (RFC 7517) for an EC signing key. Harbor publishes
-        only EC keys (P-256, ES256); no RSA or symmetric keys.
+        Public JSON Web Key for ES256 (EC) or ML-DSA-44 (AKP, RFC 9964).
       required:
         - kty
-        - crv
         - kid
-        - x
-        - y
         - use
         - alg
       properties:
         kty:
           type: string
-          description: Key type. Always "EC" for Harbor.
+          description: "Key type: EC for ES256 or AKP for ML-DSA-44."
           example: EC
         crv:
           type: string
-          description: Curve. Always "P-256" for ES256 keys.
+          x-go-type-skip-optional-pointer: true
+          description: P-256 curve name for EC keys.
           example: P-256
         kid:
           type: string
           description: Key ID (RFC 7638 thumbprint).
         x:
           type: string
-          description: Base64url-encoded x coordinate (big-endian, 32 bytes).
+          x-go-type-skip-optional-pointer: true
+          description: Base64url-encoded EC x coordinate (big-endian, 32 bytes).
         "y":
           type: string
-          description: Base64url-encoded y coordinate (big-endian, 32 bytes).
+          x-go-type-skip-optional-pointer: true
+          description: Base64url-encoded EC y coordinate (big-endian, 32 bytes).
         use:
           type: string
           description: Key use. Always "sig" (signing only).
           example: sig
         alg:
           type: string
-          description: Algorithm. Always "ES256".
-          example: ES256
+          description: "Signature algorithm: ES256 or ML-DSA-44."
+          example: ML-DSA-44
+        pub:
+          type: string
+          x-go-type-skip-optional-pointer: true
+          description: Base64url-encoded ML-DSA-44 public key for AKP keys.
     JWKSet:
       type: object
       description: JSON Web Key Set (RFC 7517 §5).

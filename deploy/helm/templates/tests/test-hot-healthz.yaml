@@ -18,7 +18,9 @@ metadata:
   name: {{ include "harbor.fullname" . }}-test-hot-healthz
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "harbor.hot.labels" . | nindent 4 }}
+    {{- include "harbor.labels" . | nindent 4 }}
+    app.kubernetes.io/name: harbor-hot-healthz-test
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: test
   annotations:
     helm.sh/hook: test
@@ -39,7 +41,11 @@ spec:
   containers:
     - name: curl
       # Pinned, minimal curl image — no shell required.
+      {{- if .Values.global.serviceTLS.enabled }}
+      image: curlimages/curl:8.18.0@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
+      {{- else }}
       image: curlimages/curl:8.6.0
+      {{- end }}
       imagePullPolicy: IfNotPresent
       # --fail turns a non-2xx response into a non-zero exit (test failure).
       # Hitting the Service FQDN exercises real cluster DNS + Service routing.
@@ -50,7 +56,14 @@ spec:
         - --show-error
         - --max-time
         - "5"
-        - http://{{ include "harbor.fullname" . }}-hot.{{ .Release.Namespace }}.svc.cluster.local/healthz
+        {{- if .Values.global.serviceTLS.enabled }}
+        - --tlsv1.3
+        - --curves
+        - X25519MLKEM768
+        - --cacert
+        - /var/run/secrets/harbor-service-ca/ca.crt
+        {{- end }}
+        - {{ ternary "https" "http" .Values.global.serviceTLS.enabled }}://{{ include "harbor.fullname" . }}-hot.{{ .Release.Namespace }}.svc.cluster.local/healthz
       resources:
         requests:
           cpu: 100m
@@ -64,3 +77,17 @@ spec:
         capabilities:
           drop:
             - ALL
+
+      {{- if .Values.global.serviceTLS.enabled }}
+      volumeMounts:
+        - name: service-ca
+          mountPath: /var/run/secrets/harbor-service-ca
+          readOnly: true
+  volumes:
+    - name: service-ca
+      secret:
+        secretName: {{ include "harbor.fullname" . }}-hot-tls
+        items:
+          - key: ca.crt
+            path: ca.crt
+      {{- end }}

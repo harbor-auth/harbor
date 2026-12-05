@@ -6,7 +6,7 @@ context: |
   Repository: harbor-auth/harbor — a privacy-first OIDC provider (AGPL-3.0).
 
   Security invariants (MUST appear in every spec touching auth/crypto):
-    - Asymmetric-only tokens: ES256 or EdDSA. Never HMAC/symmetric for JWTs.
+    - Asymmetric-only tokens: ML-DSA-44 or ES256. Never HMAC/symmetric for JWTs.
     - PPID as sub: token subject is ALWAYS a pairwise identifier derived via
       identity.DerivePPID. NEVER the raw user_id. Fail closed on any error.
     - Hash-at-rest for refresh tokens: store SHA-256(token), never plaintext.

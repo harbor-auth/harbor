@@ -21,6 +21,7 @@ on:
       - 'deploy/Dockerfile.hot'
       - 'deploy/Dockerfile.mgmt'
       - 'deploy/Dockerfile.migrate'
+      - 'deploy/Dockerfile.backup'
       - 'db/migrations/**'
       - 'go.mod'
       - 'go.sum'
@@ -113,6 +114,18 @@ jobs:
           cache-from: type=gha,scope=harbor-migrate
           cache-to: type=gha,scope=harbor-migrate,mode=max
 
+      - name: Build & push harbor-backup
+        id: build-backup
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.backup
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.REGISTRY }}/harbor-backup:${{ steps.sha.outputs.short }}
+          cache-from: type=gha,scope=harbor-backup
+          cache-to: type=gha,scope=harbor-backup,mode=max
+
       # Sign immutable references, never tags. With no key configured Cosign
       # exchanges GitHub's OIDC token for a short-lived Fulcio certificate and
       # records each signature in Rekor's transparency log.
@@ -121,10 +134,12 @@ jobs:
           HOT_DIGEST: ${{ steps.build-hot.outputs.digest }}
           MGMT_DIGEST: ${{ steps.build-mgmt.outputs.digest }}
           MIGRATE_DIGEST: ${{ steps.build-migrate.outputs.digest }}
+          BACKUP_DIGEST: ${{ steps.build-backup.outputs.digest }}
         run: |
           cosign sign --yes "${REGISTRY}/harbor-hot@${HOT_DIGEST}"
           cosign sign --yes "${REGISTRY}/harbor-mgmt@${MGMT_DIGEST}"
           cosign sign --yes "${REGISTRY}/harbor-migrate@${MIGRATE_DIGEST}"
+          cosign sign --yes "${REGISTRY}/harbor-backup@${BACKUP_DIGEST}"
 
       # Pin the exact signed manifests into the ArgoCD prod values file. yq
       # (mikefarah) is preinstalled on ubuntu-latest; env() keeps values out of
@@ -134,6 +149,7 @@ jobs:
           HOT_DIGEST: ${{ steps.build-hot.outputs.digest }}
           MGMT_DIGEST: ${{ steps.build-mgmt.outputs.digest }}
           MIGRATE_DIGEST: ${{ steps.build-migrate.outputs.digest }}
+          BACKUP_DIGEST: ${{ steps.build-backup.outputs.digest }}
         run: |
           yq -i '
             .global.image.sourceRevision = strenv(GITHUB_SHA) |
@@ -142,6 +158,7 @@ jobs:
             .migrate.image.digest = env(MIGRATE_DIGEST) |
             del(.global.image.tag)
           ' deploy/argocd/values-prod.yaml
+          yq -i '(select(.kind == "CronJob") | .spec.jobTemplate.spec.template.spec.containers[0].image) = (strenv(REGISTRY) + "/harbor-backup@" + strenv(BACKUP_DIGEST))' deploy/backup/cronjob-pgdump-local.yaml
 
       # Do not grant this bot a main-branch bypass. The explicit dispatch
       # supplies CI even when token-created PR events need GitHub approval.
@@ -152,13 +169,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git fetch origin main
-          if ! git diff --quiet "$GITHUB_SHA" origin/main -- cmd internal web db/migrations go.mod go.sum deploy/Dockerfile.hot deploy/Dockerfile.mgmt deploy/Dockerfile.migrate; then
+          if ! git diff --quiet "$GITHUB_SHA" origin/main -- cmd internal web db/migrations go.mod go.sum deploy/Dockerfile.hot deploy/Dockerfile.mgmt deploy/Dockerfile.migrate deploy/Dockerfile.backup deploy/backup/cronjob-pgdump-local.yaml; then
             echo "A newer source revision exists; refusing to propose stale images."
             exit 1
           fi
           pin_branch="deploy/images-${GITHUB_SHA}-${GITHUB_RUN_ID}"
           git switch -c "$pin_branch"
-          git add deploy/argocd/values-prod.yaml
+          git add deploy/argocd/values-prod.yaml deploy/backup/cronjob-pgdump-local.yaml
           if git diff --staged --quiet; then
             echo "Image digests already pinned."
             exit 0

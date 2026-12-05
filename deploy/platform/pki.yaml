@@ -92,3 +92,27 @@ spec:
   issuerRef:
     name: letsencrypt-production
     kind: ClusterIssuer
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: harbor-redis
+  namespace: harbor
+spec:
+  secretName: harbor-redis-tls
+  duration: 2160h
+  renewBefore: 720h
+  dnsNames:
+    - harbor-redis-master
+    - harbor-redis-master.harbor
+    - harbor-redis-master.harbor.svc
+    - harbor-redis-master.harbor.svc.cluster.local
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+  issuerRef:
+    name: harbor-internal-ca
+    kind: ClusterIssuer

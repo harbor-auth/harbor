@@ -7,8 +7,13 @@ import subprocess
 import sys
 
 VALUES = "deploy/argocd/values-prod.yaml"
+BACKUP = "deploy/backup/cronjob-pgdump-local.yaml"
+BACKUP_REPOSITORY = "ghcr.io/harbor-auth/harbor/harbor-backup"
+PENDING_BACKUP = BACKUP_REPOSITORY + "@sha256:" + "0" * 64
+LEGACY_BACKUP = "postgres:16.14-bookworm@sha256:92620daddcd947f8d5ab5ba66e848702fe443d87fed30c4cea8e389fd78dfc55"
 SOURCES = ["cmd", "internal", "web", "db/migrations", "go.mod", "go.sum",
-           "deploy/Dockerfile.hot", "deploy/Dockerfile.mgmt", "deploy/Dockerfile.migrate"]
+           "deploy/Dockerfile.hot", "deploy/Dockerfile.mgmt", "deploy/Dockerfile.migrate",
+           "deploy/Dockerfile.backup"]
 
 
 def values(ref):
@@ -34,6 +39,27 @@ def identity(config):
               for k in ("hot", "mgmt", "migrate")]]
 
 
+def backup_image(ref):
+    raw = subprocess.check_output(["git", "show", f"{ref}:{BACKUP}"])
+    expr = ('select(.kind == "CronJob" and .metadata.name == "harbor-pgdump-local") | '
+            '.spec.jobTemplate.spec.template.spec.containers[] | select(.name == "pgdump") | .image')
+    image = subprocess.check_output(["yq", "eval", "-r", expr, "-"], input=raw).decode().strip()
+    if image in (PENDING_BACKUP, LEGACY_BACKUP):
+        return None
+    if not re.fullmatch(re.escape(BACKUP_REPOSITORY) + r"@sha256:[0-9a-f]{64}", image):
+        raise SystemExit("Backup image must use the verified Harbor registry and an immutable digest.")
+    return image
+
+
+def verify_signature(image, revision):
+    subprocess.run([
+        "cosign", "verify", "--certificate-identity",
+        "https://github.com/harbor-auth/harbor/.github/workflows/publish.yml@refs/heads/main",
+        "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
+        "--certificate-github-workflow-sha", revision, image,
+    ], check=True, stdout=subprocess.DEVNULL)
+
+
 def output(changed):
     if path := os.environ.get("GITHUB_OUTPUT"):
         with open(path, "a") as stream:
@@ -43,7 +69,10 @@ def output(changed):
 def main():
     base = sys.argv[1] if len(sys.argv) > 1 else "origin/main"
     before, after = values(base), values("HEAD")
-    if identity(before) == identity(after):
+    old_backup, new_backup = backup_image(base), backup_image("HEAD")
+    if old_backup and not new_backup:
+        raise SystemExit("Replacing a signed Harbor backup image requires another signed image.")
+    if identity(before) == identity(after) and old_backup == new_backup:
         output(False)
         print("No production image identity changes.")
         return
@@ -61,13 +90,9 @@ def main():
         if image["repository"] != f"harbor-{component}" or not re.fullmatch(r"sha256:[0-9a-f]{64}", image["digest"]):
             raise SystemExit("Production image repository/digest is invalid.")
         if "--verify-signatures" in sys.argv:
-            subprocess.run([
-                "cosign", "verify", "--certificate-identity",
-                "https://github.com/harbor-auth/harbor/.github/workflows/publish.yml@refs/heads/main",
-                "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
-                "--certificate-github-workflow-sha", revision,
-                f"ghcr.io/harbor-auth/harbor/harbor-{component}@{image['digest']}",
-            ], check=True, stdout=subprocess.DEVNULL)
+            verify_signature(f"ghcr.io/harbor-auth/harbor/harbor-{component}@{image['digest']}", revision)
+    if new_backup and "--verify-signatures" in sys.argv:
+        verify_signature(new_backup, revision)
     output(True)
     print(f"Image source {revision} matches this change.")
 

@@ -77,6 +77,9 @@ spec:
             httpGet:
               path: /healthz
               port: http
+              {{- if .Values.global.serviceTLS.enabled }}
+              scheme: HTTPS
+              {{- end }}
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 2
@@ -85,6 +88,9 @@ spec:
             httpGet:
               path: /healthz
               port: http
+              {{- if .Values.global.serviceTLS.enabled }}
+              scheme: HTTPS
+              {{- end }}
             initialDelaySeconds: 5
             periodSeconds: 5
             timeoutSeconds: 2
@@ -101,6 +107,21 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            {{- if .Values.global.redisTLS.secretName }}
+            - name: redis-ca
+              mountPath: /var/run/secrets/redis-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.global.serviceTLS.enabled }}
+            - name: service-tls
+              mountPath: /var/run/secrets/harbor-service-tls
+              readOnly: true
+            {{- if .Values.mgmt.cloudIntegration.enabled }}
+            - name: public-tls
+              mountPath: /var/run/secrets/harbor-public-tls
+              readOnly: true
+            {{- end }}
+            {{- end }}
             - name: tmp
               mountPath: /tmp
             {{- if .Values.global.postgresTLS.enabled }}
@@ -117,6 +138,24 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if .Values.global.redisTLS.secretName }}
+        - name: redis-ca
+          secret:
+            secretName: {{ .Values.global.redisTLS.secretName }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        {{- if .Values.global.serviceTLS.enabled }}
+        - name: service-tls
+          secret:
+            secretName: {{ include "harbor.fullname" . }}-mgmt-tls
+        {{- if .Values.mgmt.cloudIntegration.enabled }}
+        - name: public-tls
+          secret:
+            secretName: {{ include "harbor.fullname" . }}-mgmt-cloud-tls
+        {{- end }}
+        {{- end }}
         - name: tmp
           emptyDir: {}
         {{- if .Values.global.postgresTLS.enabled }}

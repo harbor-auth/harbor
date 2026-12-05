@@ -89,8 +89,8 @@ func TestIntegrationLiveSigningKeyRotation(t *testing.T) {
 	}
 	kp := &countingKeys{KeyProvider: local}
 	timing := crypto.RotationConfig{GracePeriod: time.Hour, OverlapWindow: time.Hour}
-	a := clients.NewLiveSigningKeys(pool, kp, "EU", timing)
-	b := clients.NewLiveSigningKeys(pool, kp, "EU", timing)
+	a := clients.NewLiveSigningKeys(pool, kp, "EU", timing, crypto.SigningES256)
+	b := clients.NewLiveSigningKeys(pool, kp, "EU", timing, crypto.SigningES256)
 	// Concurrent first startup must produce exactly one active key, no strays.
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
@@ -194,7 +194,7 @@ func TestIntegrationLiveSigningKeyRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A restarted replica recovers the durable deadline, without an in-memory timer.
-	restarted := clients.NewLiveSigningKeys(pool, kp, "EU", crypto.RotationConfig{GracePeriod: time.Hour, OverlapWindow: 0})
+	restarted := clients.NewLiveSigningKeys(pool, kp, "EU", crypto.RotationConfig{GracePeriod: time.Hour, OverlapWindow: 0}, crypto.SigningES256)
 	if err = restarted.Initialize(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -278,5 +278,74 @@ func TestIntegrationLiveSigningKeyRotation(t *testing.T) {
 	}
 	if _, err = verifier.Verify(ctx, newest.AccessToken); err == nil {
 		t.Fatal("verified from stale cache after DB loss")
+	}
+}
+
+func TestIntegrationLiveSigningKeyMLDSACutover(t *testing.T) {
+	ctx := context.Background()
+	pool := rotationPool(t)
+	kp, err := crypto.NewLocalKeyProvider("integration-only-key-material-at-least-32-bytes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	timing := crypto.RotationConfig{GracePeriod: time.Hour, OverlapWindow: time.Hour}
+	old := clients.NewLiveSigningKeys(pool, kp, "EU", timing, crypto.SigningES256)
+	if err := old.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	classical, err := old.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKid := classical.ActiveSigner().KeyID()
+
+	primary := clients.NewLiveSigningKeys(pool, kp, "EU", timing, crypto.SigningMLDSA44)
+	replica := clients.NewLiveSigningKeys(pool, kp, "EU", timing, crypto.SigningMLDSA44)
+	initialized := make(chan error, 2)
+	go func() { initialized <- primary.Initialize(ctx) }()
+	go func() { initialized <- replica.Initialize(ctx) }()
+	for range 2 {
+		if err := <-initialized; err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := primary.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.AllSigners()) != 1 || snapshot.ActiveSigner().PublicJWK().Alg != crypto.SigningMLDSA44 ||
+		snapshot.ActiveSigner().KeyID() == oldKid {
+		t.Fatal("cutover must leave exactly one live ML-DSA key")
+	}
+	if err := old.Initialize(ctx); err == nil {
+		t.Fatal("an older signing policy must not replace the ML-DSA key")
+	}
+
+	issuer := oidc.NewJWTIssuer(oidc.JWTIssuerConfig{Keys: primary})
+	tokens, err := issuer.Issue(ctx, oidc.IssueParams{Issuer: "https://auth.harborauth.com", ClientID: "rp", Subject: "pairwise", Scope: "openid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := oidc.NewJWTVerifier(oidc.JWTVerifierConfig{Keys: replica, ExpectedIssuer: "https://auth.harborauth.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifier.VerifyAccessToken(ctx, tokens.AccessToken); err != nil {
+		t.Fatal(err)
+	}
+
+	rotation, err := replica.Rotate(ctx, crypto.RotateOptions{Emergency: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = primary.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.ActiveSigner().KeyID() != rotation.NewKid || snapshot.ActiveSigner().PublicJWK().Alg != crypto.SigningMLDSA44 {
+		t.Fatal("rotation lost the configured signing algorithm")
+	}
+	if _, err := verifier.VerifyAccessToken(ctx, tokens.AccessToken); err == nil {
+		t.Fatal("token signed by the retired key was accepted")
 	}
 }

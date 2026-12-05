@@ -1,0 +1,52 @@
+{{- if .Values.global.serviceTLS.enabled }}
+{{- $name := include "harbor.fullname" . }}
+{{- $namespace := .Release.Namespace }}
+{{- range $component := list "hot" "mgmt" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}-{{ $component }}-tls
+  namespace: {{ $namespace }}
+spec:
+  secretName: {{ $name }}-{{ $component }}-tls
+  duration: 2160h
+  renewBefore: 720h
+  dnsNames:
+    # One ingress transports requests for the same public origin to both services.
+    - {{ $name }}-backend.{{ $namespace }}.svc.cluster.local
+    - {{ $name }}-{{ $component }}.{{ $namespace }}.svc.cluster.local
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+  issuerRef:
+    name: harbor-internal-ca
+    kind: ClusterIssuer
+{{- end }}
+{{- if .Values.mgmt.cloudIntegration.enabled }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}-mgmt-cloud-tls
+  namespace: {{ $namespace }}
+spec:
+  secretName: {{ $name }}-mgmt-cloud-tls
+  duration: 2160h
+  renewBefore: 720h
+  dnsNames:
+    - {{ .Values.ingress.host | quote }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+  issuerRef:
+    name: letsencrypt-production
+    kind: ClusterIssuer
+{{- end }}
+{{- end }}

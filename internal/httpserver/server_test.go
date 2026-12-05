@@ -78,6 +78,7 @@ func TestRun_GracefulShutdown(t *testing.T) {
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	logger := discardLogger()
 
 	mux := NewHealthMux()
@@ -98,7 +99,11 @@ func TestRun_GracefulShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /healthz failed: %v", err)
 	}
+	_, err = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read health response: %v", err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /healthz status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
@@ -320,8 +325,11 @@ func waitForServer(t *testing.T, url string, timeout time.Duration) error {
 	for time.Now().Before(deadline) {
 		resp, err := http.Get(url)
 		if err == nil {
+			_, readErr := io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
-			return nil
+			if readErr == nil {
+				return nil
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

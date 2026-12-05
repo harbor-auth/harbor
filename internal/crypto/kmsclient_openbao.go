@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/harbor-auth/harbor/internal/transporttls"
 )
 
 // OpenBaoKMSConfig configures an OpenBao Transit client authenticated through
@@ -23,13 +24,14 @@ import (
 // exchanged for a short-lived OpenBao token; no durable OpenBao token is stored
 // in the Harbor pod.
 type OpenBaoKMSConfig struct {
-	Address       string
-	Role          string
-	TokenPath     string
-	CACertPath    string
-	TransitMount  string
-	HTTPClient    *http.Client
-	AllowInsecure bool // tests only; production configuration must use HTTPS
+	Address          string
+	Role             string
+	TokenPath        string
+	CACertPath       string
+	TransitMount     string
+	HTTPClient       *http.Client
+	AllowInsecure    bool // tests only; production configuration must use HTTPS
+	RequireHybridTLS bool
 }
 
 // OpenBaoKMSClient implements KMSClient with the OpenBao Transit secrets engine.
@@ -77,29 +79,32 @@ func NewOpenBaoKMSClient(cfg OpenBaoKMSConfig) (*OpenBaoKMSClient, error) {
 		return nil, errors.New("crypto: OpenBao Transit mount must be one path segment")
 	}
 
+	if cfg.RequireHybridTLS && (parsed.Scheme != "https" || cfg.HTTPClient != nil || cfg.CACertPath == "") {
+		return nil, errors.New("crypto: hybrid OpenBao TLS requires HTTPS and a private CA bundle")
+	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+		if cfg.RequireHybridTLS {
+			transporttls.RequireHybrid(tlsConfig)
+			transport.Proxy = nil
+		}
 		if cfg.CACertPath != "" {
-			pem, readErr := os.ReadFile(cfg.CACertPath)
-			if readErr != nil {
-				return nil, fmt.Errorf("crypto: read OpenBao CA certificate: %w", readErr)
-			}
-			roots, rootsErr := x509.SystemCertPool()
-			if rootsErr != nil {
-				roots = x509.NewCertPool()
-			}
-			if roots == nil {
-				roots = x509.NewCertPool()
-			}
-			if !roots.AppendCertsFromPEM(pem) {
-				return nil, errors.New("crypto: OpenBao CA certificate is invalid")
+			roots, err := transporttls.PrivateRoots(cfg.CACertPath)
+			if err != nil {
+				return nil, fmt.Errorf("crypto: OpenBao CA: %w", err)
 			}
 			tlsConfig.RootCAs = roots
 		}
 		transport.TLSClientConfig = tlsConfig
-		httpClient = &http.Client{Transport: transport, Timeout: 10 * time.Second}
+		httpClient = &http.Client{
+			Transport: transport,
+			Timeout:   10 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 
 	return &OpenBaoKMSClient{

@@ -11,7 +11,7 @@
 # Run (manually):
 #   docker run --rm -e DATABASE_URL=postgres://... harbor-migrate:local \
 #     -path /migrations -database "$DATABASE_URL" up
-FROM --platform=$BUILDPLATFORM golang:1.26.10 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.4 AS build
 # Pin golang-migrate at a known-good release. Bump here to upgrade.
 ARG MIGRATE_VERSION=v4.18.1
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
@@ -23,6 +23,9 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     && /out/migrate -help 2>&1 | grep -Eq 'Database drivers:.*postgres'
 
 FROM alpine:3.24.1
+# The upstream CLI module defaults to Go 1.22 TLS behavior. PostgreSQL in
+# production accepts only X25519MLKEM768.
+ENV GODEBUG=tlsmlkem=1
 # Non-root uid/gid matches the Deployment securityContext (runAsUser 65532).
 RUN apk upgrade --no-cache \
     && addgroup -g 65532 nonroot && adduser -u 65532 -G nonroot -D -H nonroot

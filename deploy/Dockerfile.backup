@@ -1,0 +1,12 @@
+FROM --platform=$BUILDPLATFORM golang:1.27.4 AS build
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /build
+RUN go mod init harbor-backup-build \
+    && go get filippo.io/age/cmd/age@v1.3.1 \
+    && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+       go build -trimpath -ldflags="-s -w" -o /out/age filippo.io/age/cmd/age
+
+FROM postgres:18.4-trixie@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
+COPY --from=build /out/age /usr/local/bin/age
+USER 999:999

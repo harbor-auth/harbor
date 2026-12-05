@@ -319,3 +319,23 @@ aws s3api put-bucket-lifecycle-configuration \
 - `rke2-etcd-s3-snippet.yaml` — RKE2 native etcd-s3 configuration reference
 - `docs/plans/offsite-etcd-backup.md` — design plan and decisions
 - `docs/infra-hardening.md` — T2 hardening roadmap
+
+
+## Encrypted local PostgreSQL backups
+
+The local CronJob streams the database dump directly into age with the
+public hybrid recipient configured under `harbor-backup-recipient`. Keep the
+matching `AGE-SECRET-KEY-PQ-1…` identity in offline operator storage. The job
+publishes a `.dump.age` file after both dumping and encryption succeed.
+
+On an isolated recovery host with age 1.3 or later, restore with a shell
+that has pipeline failure checking enabled:
+
+```bash
+set -o pipefail
+age --decrypt -i /secure/harbor-backup.agekey harbor-YYYYMMDDTHHMMSSZ.dump.age |
+  pg_restore --exit-on-error --dbname="$HARBOR_RECOVERY_DATABASE_URL"
+```
+
+Retain the earlier dumps and their original recovery procedure. Retention
+for the encrypted job counts only completed `.dump.age` files.

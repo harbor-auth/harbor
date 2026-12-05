@@ -321,7 +321,7 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 	if err != nil {
 		return oidcapi.Config{}, hotGraph{}, fmt.Errorf("harbor-hot: build OIDC service: %w", err)
 	}
-	return oidcapi.Config{UserInfoSource: deps.identifiers, Issuer: issuer, Service: svc, Keys: signingKeys, Rotator: rotator, AuditRecorder: deps.auditRecorder, RevokedJTIStore: revokedStore, RevocationFilter: filter, RevocationPublisher: redisRevocationPublisher{redisClient}, RevokedJTIChecker: revokedJTIChecker{revokedStore}, LogoutVerifier: verifier, Grants: grants, Clients: registry, SessionRevoker: sessionStore}, hotGraph{
+	return oidcapi.Config{UserInfoSource: deps.identifiers, Issuer: issuer, SigningAlgorithm: signingAlgorithm(), Service: svc, Keys: signingKeys, Rotator: rotator, AuditRecorder: deps.auditRecorder, RevokedJTIStore: revokedStore, RevocationFilter: filter, RevocationPublisher: redisRevocationPublisher{redisClient}, RevokedJTIChecker: revokedJTIChecker{revokedStore}, LogoutVerifier: verifier, Grants: grants, Clients: registry, SessionRevoker: sessionStore}, hotGraph{
 		secretLoader:  deps.secretLoader,
 		auditRecorder: deps.auditRecorder,
 		grantStore:    deps.grantStore,
@@ -349,11 +349,12 @@ func buildExternalKeyProvider(ctx context.Context, kmsConfig crypto.KMSConfig) (
 	switch provider := strings.ToLower(envString("KMS_PROVIDER", "aws")); provider {
 	case "openbao":
 		client, openBaoErr := crypto.NewOpenBaoKMSClient(crypto.OpenBaoKMSConfig{
-			Address:      os.Getenv("OPENBAO_ADDR"),
-			Role:         os.Getenv("OPENBAO_KUBERNETES_ROLE"),
-			TokenPath:    os.Getenv("OPENBAO_TOKEN_PATH"),
-			CACertPath:   os.Getenv("OPENBAO_CACERT"),
-			TransitMount: envString("OPENBAO_TRANSIT_MOUNT", "transit"),
+			RequireHybridTLS: os.Getenv("OPENBAO_REQUIRE_HYBRID_TLS") == "true",
+			Address:          os.Getenv("OPENBAO_ADDR"),
+			Role:             os.Getenv("OPENBAO_KUBERNETES_ROLE"),
+			TokenPath:        os.Getenv("OPENBAO_TOKEN_PATH"),
+			CACertPath:       os.Getenv("OPENBAO_CACERT"),
+			TransitMount:     envString("OPENBAO_TRANSIT_MOUNT", "transit"),
 		})
 		if openBaoErr != nil {
 			return nil, fmt.Errorf("external OpenBao KMS client configuration: %w", openBaoErr)
@@ -370,9 +371,13 @@ func buildExternalKeyProvider(ctx context.Context, kmsConfig crypto.KMSConfig) (
 	}
 }
 
+func signingAlgorithm() string {
+	return envString("OIDC_SIGNING_ALGORITHM", crypto.SigningES256)
+}
+
 func buildSigningStackWithProvider(ctx context.Context, pool *pgxpool.Pool, kp crypto.KeyProvider, logger *slog.Logger) (oidc.TokenIssuer, crypto.SigningKeySource, oidcapi.KeyRotator, error) {
 	// JWKS max-age is 5 minutes; allow a full cache interval before signing.
-	keys := clients.NewLiveSigningKeys(pool, kp, envString("REGION", "EU"), crypto.RotationConfig{GracePeriod: 6 * time.Minute, OverlapWindow: 15 * time.Minute})
+	keys := clients.NewLiveSigningKeys(pool, kp, envString("REGION", "EU"), crypto.RotationConfig{GracePeriod: 6 * time.Minute, OverlapWindow: 15 * time.Minute}, signingAlgorithm())
 	if err := keys.Initialize(ctx); err != nil {
 		return nil, nil, nil, fmt.Errorf("harbor-hot: initialize signing keys: %w", err)
 	}

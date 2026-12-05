@@ -47,9 +47,8 @@ func (s *Server) metadata() openapi.OpenIDProviderMetadata {
 		SubjectTypesSupported: []openapi.OpenIDProviderMetadataSubjectTypesSupported{
 			openapi.Pairwise,
 		},
-		// ES256 only — EdDSA is not supported by the issuer or verifier.
 		IdTokenSigningAlgValuesSupported: []openapi.OpenIDProviderMetadataIdTokenSigningAlgValuesSupported{
-			openapi.ES256,
+			s.signingAlgorithm,
 		},
 		// OAuth 2.1: Authorization Code + refresh only — no implicit/ROPC (§3.1).
 		// (These enum constants carry the full type prefix because the same

@@ -18,6 +18,12 @@ metadata:
     {{- with .Values.ingress.annotations }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+    {{- if .Values.global.serviceTLS.enabled }}
+    nginx.ingress.kubernetes.io/backend-protocol: HTTPS
+    nginx.ingress.kubernetes.io/proxy-ssl-verify: "on"
+    nginx.ingress.kubernetes.io/proxy-ssl-name: {{ include "harbor.fullname" . }}-backend.{{ .Release.Namespace }}.svc.cluster.local
+    nginx.ingress.kubernetes.io/proxy-ssl-secret: {{ .Release.Namespace }}/{{ include "harbor.fullname" . }}-hot-tls
+    {{- end }}
     # Block privileged admin endpoints at the ingress layer — defence-in-depth
     # on top of application-level auth. The /admin/* paths must never be
     # reachable from the internet regardless of auth state.
