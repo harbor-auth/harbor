@@ -64,6 +64,37 @@ func TestHelmSecurityContract(t *testing.T) {
 	assertConfigMapData(t, objects)
 }
 
+func TestProductionPostQuantumConfiguration(t *testing.T) {
+	path := os.Getenv("HELM_PRODUCTION_RENDERED")
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := decode(t, data)
+	assertConfigMapData(t, objects)
+	for _, component := range []string{"hot", "mgmt"} {
+		config := find(t, objects, "ConfigMap", "harbor-"+component+"-config")
+		want := map[string]string{
+			"HARBOR_POSTGRES_REQUIRE_HYBRID_TLS": "true",
+			"HARBOR_REDIS_CA_FILE":               "/var/run/secrets/redis-tls/ca.crt",
+			"HARBOR_SERVICE_TLS_DIR":             "/var/run/secrets/harbor-service-tls",
+			"OPENBAO_REQUIRE_HYBRID_TLS":         "true",
+		}
+		if component == "mgmt" {
+			want["HARBOR_HOT_CA_FILE"] = "/var/run/secrets/harbor-service-tls/ca.crt"
+			want["HARBOR_PUBLIC_TLS_NAME"] = "auth.harborauth.com"
+		}
+		for key, value := range want {
+			if got := pathString(t, config, "data", key); got != value {
+				t.Errorf("%s ConfigMap data[%q] = %q, want %q", component, key, got, value)
+			}
+		}
+	}
+}
+
 // ConfigMap environment values must be strings under data; Helm accepts
 // arbitrary metadata fields that the Kubernetes API subsequently rejects.
 func assertConfigMapData(t *testing.T, objects []object) {

@@ -13,8 +13,10 @@ standard classical algorithms supported by existing authenticators.
 - Prepare the PostgreSQL 18 data directory before applying the platform
   manifest. Use an offline PostgreSQL major-version upgrade or restore into a
   new volume. Retain the prior volume and encrypted backup and validate the
-  application roles, migrations, and row counts on the replacement. Keep the
-  configured `PGDATA` path. PostgreSQL 18 rejects PostgreSQL 16 data files.
+  application roles, migrations, and row counts on the replacement. Restore
+  to `/var/lib/postgresql/data/pgdata-18` on the mounted volume. Preserve the
+  existing `/var/lib/postgresql/data/pgdata` directory for rollback. The
+  workload requires a prepared PG18 directory when the PG16 directory exists.
 - Generate an age hybrid recovery identity with `age-keygen -pq` in operator
   storage. Put its public `age1pq1…` recipient in the `recipient` key of the
   `harbor-backup-recipient` ConfigMap in the `harbor` namespace. The backup
@@ -25,6 +27,9 @@ standard classical algorithms supported by existing authenticators.
   Deploy the matching platform, ingress, application, and Cloud resources
   in the same maintenance window. Harbor Cloud's existing private DNS must
   resolve `auth.harborauth.com` to the WireGuard peer for port 30081.
+- Verify that each active relying party accepts an ML-DSA-44 ID token and
+  can read its AKP public key from the issuer's JWKS. Include those relying
+  parties in the sign-in checks after switching the issuer.
 - Confirm Cloudflare uses certificate-verified HTTPS and hybrid key agreement
   to the origin. The Traefik origin accepts TLS 1.3 with
   `X25519MLKEM768`. Public client-to-Cloudflare policy remains a zone setting.
@@ -37,9 +42,12 @@ cache lifetime.
 
 ## Verification
 
-Record the negotiated key-exchange group, including a negative probe that
-offers only a classical group, on the origin, the Harbor application
-listeners, OpenBao, PostgreSQL, and Redis. Probe the origin from an allowed
+Record the negotiated key-exchange group on the origin, the Harbor application
+listeners, OpenBao, PostgreSQL, and Redis. Probe the origin, application
+listeners, PostgreSQL and Redis with a classical-only client and confirm they
+reject it. OpenBao 2.6 still permits classical clients at its listener. Test
+that Harbor refuses to send requests to an OpenBao listener offering only a
+classical group. Probe the origin from an allowed
 network. Check Harbor Cloud's OIDC callback and management API over the
 private connection. Exercise signup, a passkey login, token exchange,
 UserInfo, and signing-key rotation. The discovery document and JWKS should
@@ -54,5 +62,8 @@ snapshot to the same offline recipient before moving it off-host. Older
 backups need their original keys and restore procedure. Inspect the external
 auto-unseal connection and any offsite backup jobs before including them in a
 post-quantum coverage claim.
+
+Watch the Redis leaf certificate expiration and restart the Redis workload
+after cert-manager projects a renewal. Redis loads the certificate at startup.
 
 See the [backup guide](../../deploy/backup/README.md) for storage and retention.

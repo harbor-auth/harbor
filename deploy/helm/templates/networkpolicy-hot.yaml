@@ -27,6 +27,15 @@ spec:
       ports:
         - port: {{ .Values.hot.port }}
           protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: harbor-hot-healthz-test
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: test
+      ports:
+        - port: {{ .Values.hot.port }}
+          protocol: TCP
     {{- if .Values.mgmt.cloudIntegration.enabled }}
     # harbor-mgmt, for the internal/cloudapi key-rotation proxy call
     # (POST /admin/v1/keys/rotate -> harbor-hot's POST /admin/keys/rotate,

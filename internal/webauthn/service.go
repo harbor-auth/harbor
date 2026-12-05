@@ -6,11 +6,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"github.com/google/uuid"
 	"io"
 
 	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/protocol/webauthncose"
 	gowebauthn "github.com/go-webauthn/webauthn/webauthn"
+	"github.com/google/uuid"
 )
 
 // ErrClonedAuthenticator is returned from FinishLogin when the authenticator's
@@ -73,7 +74,14 @@ func (s *Service) BeginRegistration(ctx context.Context, userID []byte) (*protoc
 	}
 	options, session, err := s.wa.BeginRegistration(user,
 		gowebauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
-		gowebauthn.WithCredentialParameters(gowebauthn.CredentialParametersPQCRecommendedL3()),
+		gowebauthn.WithCredentialParameters(append(
+			[]protocol.CredentialParameter{
+				{Type: protocol.PublicKeyCredentialType, Algorithm: webauthncose.AlgMLDSA44},
+				{Type: protocol.PublicKeyCredentialType, Algorithm: webauthncose.AlgMLDSA65},
+				{Type: protocol.PublicKeyCredentialType, Algorithm: webauthncose.AlgMLDSA87},
+			},
+			gowebauthn.CredentialParametersDefault()...,
+		)),
 	)
 	if err != nil {
 		return nil, "", err

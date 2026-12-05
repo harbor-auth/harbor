@@ -220,6 +220,12 @@ jobs:
           HELM_RENDERED: ${{ github.workspace }}/rendered.yaml
         run: go test ./deploy/contract
 
+      - name: Assert production hybrid TLS configuration
+        if: matrix.configuration == 'default'
+        run: |
+          helm template harbor deploy/helm --namespace harbor -f deploy/argocd/values-prod.yaml > production-rendered.yaml
+          HELM_PRODUCTION_RENDERED="$PWD/production-rendered.yaml" go test ./deploy/contract -run TestProductionPostQuantumConfiguration
+
   # e2e — Foundation F8: the composed OIDC harness run on every PR.
   # Runs `make e2e` (docker-compose + `go test -tags=e2e ./e2e/...`) in the
   # pinned toolchain, exercising authorize→token→JWKS + the §11.7 negatives

@@ -61,6 +61,8 @@ spec:
             - "6379"
             - --tls-protocols
             - TLSv1.3
+            - --tls-groups
+            - X25519MLKEM768
             - --tls-cert-file
             - /etc/redis-tls/tls.crt
             - --tls-key-file
@@ -80,14 +82,14 @@ spec:
               containerPort: 6379
           readinessProbe:
             exec:
-              command: [redis-cli, --tls, --cacert, /etc/redis-tls/ca.crt, --sni, harbor-redis-master.harbor.svc.cluster.local, ping]
+              command: [redis-cli, --tls, --tls-groups, X25519MLKEM768, --cacert, /etc/redis-tls/ca.crt, --sni, harbor-redis-master.harbor.svc.cluster.local, ping]
             initialDelaySeconds: 3
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 6
           livenessProbe:
             exec:
-              command: [redis-cli, --tls, --cacert, /etc/redis-tls/ca.crt, --sni, harbor-redis-master.harbor.svc.cluster.local, ping]
+              command: [redis-cli, --tls, --tls-groups, X25519MLKEM768, --cacert, /etc/redis-tls/ca.crt, --sni, harbor-redis-master.harbor.svc.cluster.local, ping]
             initialDelaySeconds: 20
             periodSeconds: 10
             timeoutSeconds: 2

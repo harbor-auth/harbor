@@ -2,6 +2,11 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
+  name: {{ include "harbor.fullname" . }}-mgmt-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "harbor.mgmt.labels" . | nindent 4 }}
+data:
   HARBOR_POSTGRES_REQUIRE_HYBRID_TLS: {{ .Values.global.postgresTLS.requireHybridTLS | quote }}
   {{- if .Values.global.redisTLS.secretName }}
   HARBOR_REDIS_CA_FILE: /var/run/secrets/redis-tls/ca.crt
@@ -14,11 +19,6 @@ metadata:
   HARBOR_PUBLIC_TLS_NAME: {{ .Values.ingress.host | quote }}
   {{- end }}
   {{- end }}
-  name: {{ include "harbor.fullname" . }}-mgmt-config
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "harbor.mgmt.labels" . | nindent 4 }}
-data:
   USER_DEK_PROVIDER: {{ .Values.userDEK.provider | quote }}
   USER_DEK_LEGACY_READ_ENABLED: {{ .Values.userDEK.legacyReadEnabled | quote }}
   USER_DEK_WRITE_EXTERNAL_ENABLED: {{ .Values.userDEK.writeExternalEnabled | quote }}
