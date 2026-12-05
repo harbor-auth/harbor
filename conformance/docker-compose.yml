@@ -22,7 +22,7 @@
 # (pairwise subjects, prompt=none, etc.) — that is the honest gate.
 services:
   harbor-hot:
-    image: golang:1.27.3
+    image: golang:1.27.4
     working_dir: /src
     command: ["go", "run", "./cmd/harbor-hot"]
     environment:
