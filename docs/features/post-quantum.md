@@ -32,7 +32,9 @@ standard classical algorithms supported by existing authenticators.
   parties in the sign-in checks after switching the issuer.
 - Confirm Cloudflare uses certificate-verified HTTPS and hybrid key agreement
   to the origin. The Traefik origin accepts TLS 1.3 with
-  `X25519MLKEM768`. Public client-to-Cloudflare policy remains a zone setting.
+  `X25519MLKEM768`. Its public listener forwards over certificate-verified
+  HTTPS to the ingress-nginx routes on a loopback-only listener. Keep the
+  public client-to-Cloudflare policy in the zone settings.
 
 At startup, an issuer configured for ML-DSA-44 retires live ES256 signing keys
 and promotes a new ML-DSA key in one database transaction. Previously issued
