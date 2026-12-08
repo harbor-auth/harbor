@@ -23,7 +23,7 @@ global:
   image:
     registry: ghcr.io/harbor-auth/harbor
     pullPolicy: IfNotPresent
-    sourceRevision: 0d3e145d57d544fce3783a8d66ffb84d0643fdda
+    sourceRevision: 9431493d45d183f32c4f1b7849fbfaee1136aa2a
   redisTLS:
     secretName: harbor-redis-tls
   serviceTLS:
@@ -39,7 +39,7 @@ region: EU
 hot:
   signingAlgorithm: ML-DSA-44
   image:
-    digest: sha256:065079ad90d3c4e3824b030dbd45b3648473a8aef01c207a1390368c7df698d2
+    digest: sha256:4eca48286d6a2ca6928357a14190ac745f639911c0c5a4c8d1a249800934f3e5
   # Single node — one replica. HPA/PDB are meaningless here and are disabled.
   replicaCount: 1
   issuer: https://auth.harborauth.com
@@ -90,7 +90,7 @@ mgmt:
   authorizeCompleteURL: https://auth.harborauth.com/authorize/complete
   registrationBaseURL: https://auth.harborauth.com
   image:
-    digest: sha256:79af03b3cf3147ee0487f2486f89edd226d657e632ebed4d2c19517aad2a557a
+    digest: sha256:a323bb12d4f25dc271fb82f898e40b93c4057eb3dcec2e7a3c0f58dc9cb768bf
   replicaCount: 1
   webauthn:
     rpId: auth.harborauth.com
@@ -146,7 +146,7 @@ migrate:
   secrets:
     existingSecret: harbor-migrate-secrets
   image:
-    digest: sha256:e319331a6df6eddba5784c0328e339b873e104477d6afe884992dc14d80d8ec5
+    digest: sha256:9981e7522240046978d320a5ceeda952f333b2d0bf7318836184277044591d3a
 # The harbor namespace already exists (created by the initial install); ArgoCD
 # manages resources inside it but must not try to re-create it.
 namespace:
