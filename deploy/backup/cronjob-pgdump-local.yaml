@@ -95,7 +95,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: pgdump
-              image: ghcr.io/harbor-auth/harbor/harbor-backup@sha256:0000000000000000000000000000000000000000000000000000000000000000
+              image: ghcr.io/harbor-auth/harbor/harbor-backup@sha256:9abd96fe7b20f8e7511e45008d58305176e55deef89c42e237661d575196eff0
               imagePullPolicy: IfNotPresent
               command:
                 - /bin/bash
