@@ -13,9 +13,9 @@ spec:
   failurePolicy: abort
   valuesContent: |
     image:
-      tag: v3.7.16
-      digest: sha256:abb2b9c1b132b5b0be40d09c85bf8d3dab2a59fa0eb3aa955ab8be5efbb73de6
-    versionOverride: v3.7.16
+      tag: v3.7.21
+      digest: sha256:8771d62653c04d3de87c50268eae1a37506c4b3e70fa7a16cd2bfb5e45c38ee3
+    versionOverride: v3.7.21
     deployment:
       kind: DaemonSet
       dnsPolicy: ClusterFirstWithHostNet
@@ -30,6 +30,12 @@ spec:
         type: configMap
     additionalArguments:
       - --providers.file.filename=/etc/harbor-tls/options.yaml
+      # The ingress-nginx provider assigns its own TLS options to each host.
+      # Bind those routers to loopback and apply the origin policy at websecure.
+      - --entrypoints.harbor-origin.address=127.0.0.1:18445
+      - --entrypoints.harbor-origin.forwardedheaders.trustedips=127.0.0.1/32
+      - --providers.kubernetesingressnginx.httpentrypoint=web
+      - --providers.kubernetesingressnginx.httpsentrypoint=harbor-origin
     providers:
       kubernetesCRD:
         enabled: false
@@ -72,7 +78,9 @@ spec:
         port: 18444
         http:
           aliasHeadersStrategy: reject
-        forwardedHeaders: *cloudflareForwardedHeaders
+        forwardedHeaders:
+          trustedIPs: *cloudflareForwardedHeaders
+          insecure: false
       traefik:
         port: 19091
       metrics:
@@ -103,6 +111,22 @@ spec:
         name: harbor-origin-tls
       data:
         options.yaml: |
+          http:
+            routers:
+              harbor-origin:
+                entryPoints: [websecure]
+                rule: Host(`auth.harborauth.com`)
+                service: harbor-origin
+                tls: {}
+            services:
+              harbor-origin:
+                loadBalancer:
+                  serversTransport: harbor-origin
+                  servers:
+                    - url: https://127.0.0.1:18445
+            serversTransports:
+              harbor-origin:
+                serverName: auth.harborauth.com
           tls:
             options:
               default:
