@@ -39,7 +39,12 @@ global:
   #   kubectl create secret docker-registry ghcr-pull -n harbor   #     --docker-server=ghcr.io --docker-username=<user> --docker-password=<token>
   # then set:  global.imagePullSecrets: [ghcr-pull]
   imagePullSecrets: []
+  redisTLS:
+    secretName: ""
+  serviceTLS:
+    enabled: false
   postgresTLS:
+    requireHybridTLS: false
     # Mount the issuing CA so DATABASE_URL can use sslmode=verify-full.
     enabled: false
     secretName: harbor-postgresql-tls

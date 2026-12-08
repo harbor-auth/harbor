@@ -2,8 +2,10 @@ package crypto
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -98,4 +100,53 @@ func newTestOpenBaoClient(t *testing.T, server *httptest.Server) *OpenBaoKMSClie
 		t.Fatal(err)
 	}
 	return client
+}
+
+func TestOpenBaoRequiresHybridTLS(t *testing.T) {
+	for _, group := range []tls.CurveID{tls.X25519MLKEM768, tls.CurveP256} {
+		t.Run(group.String(), func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.TLS.CurveID != tls.X25519MLKEM768 {
+					t.Errorf("negotiated group: %v", r.TLS.CurveID)
+				}
+				switch r.URL.Path {
+				case "/v1/auth/kubernetes/login":
+					_, _ = w.Write([]byte(`{"auth":{"client_token":"test-token","lease_duration":120}}`))
+				case "/v1/transit/decrypt/harbor-eu":
+					_, _ = w.Write([]byte(`{"data":{"plaintext":"c2VjcmV0"}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{group}}
+			server.StartTLS()
+			defer server.Close()
+
+			dir := t.TempDir()
+			ca := filepath.Join(dir, "ca.pem")
+			if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			token := filepath.Join(dir, "token")
+			if err := os.WriteFile(token, []byte("test-projected-token"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			client, err := NewOpenBaoKMSClient(OpenBaoKMSConfig{
+				Address: server.URL, Role: "harbor-hot", TokenPath: token, CACertPath: ca, RequireHybridTLS: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := client.Decrypt(context.Background(), "harbor-eu", []byte("vault:v1:foo"))
+			if group == tls.X25519MLKEM768 {
+				if err != nil || string(got) != "secret" || requests.Load() != 2 {
+					t.Fatalf("hybrid TLS decrypt = %q, %v (requests %d)", got, err, requests.Load())
+				}
+			} else if err == nil || requests.Load() != 0 {
+				t.Fatalf("classical TLS sent an OpenBao request (requests %d, error %v)", requests.Load(), err)
+			}
+		})
+	}
 }

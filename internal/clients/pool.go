@@ -2,12 +2,14 @@ package clients
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
 	"time"
 
+	"github.com/harbor-auth/harbor/internal/transporttls"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -46,6 +48,17 @@ func ConnectDB(ctx context.Context, logger *slog.Logger) (*pgxpool.Pool, error) 
 		return nil, fmt.Errorf("pgxpool.ParseConfig: %w", err)
 	}
 
+	if os.Getenv("HARBOR_POSTGRES_REQUIRE_HYBRID_TLS") == "true" {
+		if err := requireVerifiedPostgresTLS(cfg.ConnConfig.TLSConfig); err != nil {
+			return nil, err
+		}
+		for _, fallback := range cfg.ConnConfig.Fallbacks {
+			if err := requireVerifiedPostgresTLS(fallback.TLSConfig); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	settings, err := poolSettingsFromEnv()
 	if err != nil {
 		return nil, fmt.Errorf("database pool configuration: %w", err)
@@ -70,6 +83,15 @@ func ConnectDB(ctx context.Context, logger *slog.Logger) (*pgxpool.Pool, error) 
 	}
 	logger.Info("connected to database")
 	return pool, nil
+}
+
+func requireVerifiedPostgresTLS(cfg *tls.Config) error {
+	// No sslmode=prefer fallback, verify-ca-only, or plaintext endpoints.
+	if cfg == nil || cfg.InsecureSkipVerify || cfg.ServerName == "" {
+		return fmt.Errorf("PostgreSQL hybrid TLS requires sslmode=verify-full")
+	}
+	transporttls.RequireHybrid(cfg)
+	return nil
 }
 
 type poolSettings struct {

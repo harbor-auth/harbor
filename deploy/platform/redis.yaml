@@ -50,10 +50,27 @@ spec:
           type: RuntimeDefault
       containers:
         - name: redis
-          image: redis:7.4.11-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf
+          image: redis:8.12.0-trixie@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed
           imagePullPolicy: IfNotPresent
           command: [redis-server]
-          args: [/etc/redis-auth/redis.conf]
+          args:
+            - /etc/redis-auth/redis.conf
+            - --port
+            - "0"
+            - --tls-port
+            - "6379"
+            - --tls-protocols
+            - TLSv1.3
+            - --tls-groups
+            - X25519MLKEM768
+            - --tls-cert-file
+            - /etc/redis-tls/tls.crt
+            - --tls-key-file
+            - /etc/redis-tls/tls.key
+            - --tls-ca-cert-file
+            - /etc/redis-tls/ca.crt
+            - --tls-auth-clients
+            - "no"
           env:
             - name: REDISCLI_AUTH
               valueFrom:
@@ -65,14 +82,14 @@ spec:
               containerPort: 6379
           readinessProbe:
             exec:
-              command: [redis-cli, ping]
+              command: [redis-cli, --tls, --tls-groups, X25519MLKEM768, --cacert, /etc/redis-tls/ca.crt, --sni, harbor-redis-master.harbor.svc.cluster.local, ping]
             initialDelaySeconds: 3
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 6
           livenessProbe:
             exec:
-              command: [redis-cli, ping]
+              command: [redis-cli, --tls, --tls-groups, X25519MLKEM768, --cacert, /etc/redis-tls/ca.crt, --sni, harbor-redis-master.harbor.svc.cluster.local, ping]
             initialDelaySeconds: 20
             periodSeconds: 10
             timeoutSeconds: 2
@@ -95,9 +112,16 @@ spec:
             - name: auth
               mountPath: /etc/redis-auth
               readOnly: true
+            - name: redis-tls
+              mountPath: /etc/redis-tls
+              readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: redis-tls
+          secret:
+            secretName: harbor-redis-tls
+            defaultMode: 0440
         - name: auth
           secret:
             secretName: harbor-redis-auth

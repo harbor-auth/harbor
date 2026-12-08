@@ -20,7 +20,7 @@ volumes:
 
 services:
   mail-cert:
-    image: golang:1.26
+    image: golang:1.27.4
     entrypoint: ["sh", "-ec"]
     command:
       - >-
@@ -133,12 +133,13 @@ services:
         condition: service_healthy
 
   harbor-hot:
-    image: golang:1.26.10
+    image: golang:1.27.4
     working_dir: /src
     command: ["go", "run", "./cmd/harbor-hot"]
     environment:
       <<: *harbor-dependencies
       PORT: "8080"
+      OIDC_SIGNING_ALGORITHM: ${HARBOR_E2E_SIGNING_ALGORITHM:-ES256}
       ISSUER: http://localhost:8080
       REGION: EU
       LOGIN_URL: http://localhost:8081/login
@@ -166,7 +167,7 @@ services:
       start_period: 120s
 
   harbor-mgmt:
-    image: golang:1.26.10
+    image: golang:1.27.4
     working_dir: /src
     command: ["go", "run", "./cmd/harbor-mgmt"]
     environment:

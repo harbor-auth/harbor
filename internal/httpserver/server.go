@@ -5,10 +5,16 @@ package httpserver
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
+
+	"github.com/harbor-auth/harbor/internal/transporttls"
 )
 
 // NewHealthMux returns a mux with a single liveness endpoint:
@@ -44,6 +50,15 @@ func Run(ctx context.Context, addr string, h http.Handler, logger *slog.Logger) 
 		IdleTimeout:       60 * time.Second,
 	}
 
+	certDir := os.Getenv("HARBOR_SERVICE_TLS_DIR")
+	if certDir != "" {
+		tlsConfig, err := serviceTLSConfig(certDir, os.Getenv("HARBOR_PUBLIC_TLS_DIR"), os.Getenv("HARBOR_PUBLIC_TLS_NAME"))
+		if err != nil {
+			return err
+		}
+		srv.TLSConfig = tlsConfig
+	}
+
 	// Shut down gracefully when the context is cancelled. The goroutine also
 	// exits if the server stops on its own (serveDone), so it never leaks.
 	serveDone := make(chan struct{})
@@ -73,11 +88,57 @@ func Run(ctx context.Context, addr string, h http.Handler, logger *slog.Logger) 
 	// cmd/harbor-mgmt) then exits cleanly. This is the correct outcome: the
 	// server was never fully bound, so a nil-return (not an error) is right.
 	logger.Info("http server listening", "addr", addr)
-	err := srv.ListenAndServe()
+	var err error
+	if srv.TLSConfig == nil {
+		err = srv.ListenAndServe()
+	} else {
+		err = srv.ListenAndServeTLS("", "")
+	}
 	close(serveDone)
 	<-shutdownDone
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// serviceTLSConfig reads projected keys at handshake time so cert-manager
+// renewals take effect without restarting the service.
+func serviceTLSConfig(privateDir, publicDir, publicName string) (*tls.Config, error) {
+	load := func(dir string) (*tls.Certificate, error) {
+		cert, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+		if err != nil {
+			return nil, err
+		}
+		return &cert, nil
+	}
+	if _, err := load(privateDir); err != nil {
+		return nil, err
+	}
+	if publicDir != "" {
+		if publicName == "" {
+			return nil, errors.New("public TLS certificate requires HARBOR_PUBLIC_TLS_NAME")
+		}
+		cert, err := load(publicDir)
+		if err != nil {
+			return nil, err
+		}
+		leaf, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return nil, err
+		}
+		if err := leaf.VerifyHostname(publicName); err != nil {
+			return nil, err
+		}
+	}
+	cfg := &tls.Config{
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if publicDir != "" && hello.ServerName == publicName {
+				return load(publicDir)
+			}
+			return load(privateDir)
+		},
+	}
+	transporttls.RequireHybrid(cfg)
+	return cfg, nil
 }

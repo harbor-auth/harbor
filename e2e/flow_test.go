@@ -19,7 +19,7 @@ package e2e
 
 import (
 	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -31,6 +31,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/harbor-auth/harbor/internal/crypto"
 )
 
 const (
@@ -507,7 +509,7 @@ func TestRefreshInvalidTokenIsInvalidGrant(t *testing.T) {
 // TestJWKSSignatureVerification is a cryptographic end-to-end gate: it runs the
 // full PKCE authorize→token flow against the live server, fetches the public key
 // from /jwks.json, and verifies that both the id_token and access_token carry a
-// valid ES256 signature — ECDSA P-256 sign over SHA-256(header.payload) — using
+// valid signature produced by the configured JWS algorithm, using
 // the exact key advertised in JWKS. This catches the class of bug where tokens
 // are structurally correct but unsigned or signed with an unrelated key.
 //
@@ -556,117 +558,104 @@ func TestJWKSSignatureVerification(t *testing.T) {
 
 func verifyTokensAgainstJWKS(t *testing.T, idToken, accessToken string) {
 	t.Helper()
-	// Step 2: fetch JWKS.
-	jwksResp, err := http.Get(baseURL() + "/jwks.json")
+	keys := readSigningJWKS(t)
+	for name, rawToken := range map[string]string{"id_token": idToken, "access_token": accessToken} {
+		parts := strings.Split(rawToken, ".")
+		verify := tokenSignatureVerifier(t, parts, keys)
+		if !verify([]byte(parts[0] + "." + parts[1])) {
+			t.Fatalf("%s: token does not verify against its JWKS key", name)
+		}
+	}
+}
+
+func readSigningJWKS(t *testing.T) []crypto.JWK {
+	t.Helper()
+	response, err := http.Get(baseURL() + "/jwks.json")
 	if err != nil {
 		t.Fatalf("GET /jwks.json: %v", err)
 	}
-	defer jwksResp.Body.Close()
-	if jwksResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /jwks.json = %d, want 200", jwksResp.StatusCode)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("GET /jwks.json = %d, want 200", response.StatusCode)
 	}
 	var jwks struct {
-		Keys []struct {
-			Kid string `json:"kid"`
-			Kty string `json:"kty"`
-			Crv string `json:"crv"`
-			Alg string `json:"alg"`
-			Use string `json:"use"`
-			X   string `json:"x"`
-			Y   string `json:"y"`
-		} `json:"keys"`
+		Keys []crypto.JWK `json:"keys"`
 	}
-	if err := json.NewDecoder(jwksResp.Body).Decode(&jwks); err != nil {
+	if err := json.NewDecoder(response.Body).Decode(&jwks); err != nil {
 		t.Fatalf("decode JWKS: %v", err)
 	}
 	if len(jwks.Keys) == 0 {
 		t.Fatal("/jwks.json returned no keys")
 	}
+	return jwks.Keys
+}
 
-	// Step 3: for each token, locate the signing key by kid and verify the
-	// ES256 signature cryptographically (ecdsa.Verify on SHA-256(header.payload)).
-	for name, rawToken := range map[string]string{"id_token": idToken, "access_token": accessToken} {
-		parts := strings.Split(rawToken, ".")
-		if len(parts) != 3 {
-			t.Fatalf("%s: not a 3-part compact JWT (got %d parts)", name, len(parts))
-		}
-
-		// Decode header → alg + kid.
-		hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
-		if err != nil {
-			t.Fatalf("%s: decode header: %v", name, err)
-		}
-		var hdr struct {
-			Alg string `json:"alg"`
-			Kid string `json:"kid"`
-		}
-		if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
-			t.Fatalf("%s: unmarshal header: %v", name, err)
-		}
-		if hdr.Alg != "ES256" {
-			t.Fatalf("%s: alg = %q, want ES256", name, hdr.Alg)
-		}
-		if hdr.Kid == "" {
-			t.Fatalf("%s: header has no kid", name)
-		}
-
-		// Find the matching JWKS key.
-		var xStr, yStr string
-		var found bool
-		for _, k := range jwks.Keys {
-			if k.Kid == hdr.Kid {
-				if k.Kty != "EC" || k.Crv != "P-256" {
-					t.Fatalf("%s: JWKS key kid=%q: kty=%q crv=%q, want EC / P-256", name, k.Kid, k.Kty, k.Crv)
-				}
-				if k.Alg != "ES256" {
-					t.Fatalf("%s: JWKS key kid=%q: alg=%q, want ES256", name, k.Kid, k.Alg)
-				}
-				if k.Use != "sig" {
-					t.Fatalf("%s: JWKS key kid=%q: use=%q, want sig", name, k.Kid, k.Use)
-				}
-				xStr, yStr = k.X, k.Y
-				found = true
-				break
+func tokenSignatureVerifier(t *testing.T, parts []string, keys []crypto.JWK) func([]byte) bool {
+	t.Helper()
+	if len(parts) != 3 {
+		t.Fatalf("expected a 3-part compact JWT, got %d parts", len(parts))
+	}
+	header, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		t.Fatalf("decode JWT header: %v", err)
+	}
+	var h struct {
+		Alg string `json:"alg"`
+		Kid string `json:"kid"`
+	}
+	if err := json.Unmarshal(header, &h); err != nil {
+		t.Fatalf("parse JWT header: %v", err)
+	}
+	if expected := envOr("HARBOR_E2E_SIGNING_ALGORITHM", crypto.SigningES256); h.Alg != expected {
+		t.Fatalf("JWT alg = %q, want %q", h.Alg, expected)
+	}
+	if h.Kid == "" {
+		t.Fatal("JWT has no kid")
+	}
+	var jwk *crypto.JWK
+	for i := range keys {
+		if keys[i].Kid == h.Kid {
+			if jwk != nil {
+				t.Fatalf("duplicate key for kid %q", h.Kid)
 			}
+			jwk = &keys[i]
 		}
-		if !found {
-			t.Fatalf("%s: kid %q not found in JWKS (%d key(s) present)", name, hdr.Kid, len(jwks.Keys))
+	}
+	if jwk == nil || jwk.Alg != h.Alg || jwk.Use != "sig" {
+		t.Fatalf("kid %q has no matching signing key for %q", h.Kid, h.Alg)
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("decode signature: %v", err)
+	}
+	key, err := jwk.SigningPublicKey()
+	if err != nil {
+		t.Fatalf("parse signing JWK: %v", err)
+	}
+	switch publicKey := key.(type) {
+	case *ecdsa.PublicKey:
+		if len(jwk.X) != 43 || len(jwk.Y) != 43 || len(signature) != 64 {
+			t.Fatal("ES256 needs 32-byte coordinates and a 64-byte signature")
 		}
-
-		// Reconstruct the ECDSA P-256 public key from the base64url-encoded x, y.
-		xBytes, err := base64.RawURLEncoding.DecodeString(xStr)
-		if err != nil {
-			t.Fatalf("%s: decode JWK x: %v", name, err)
+		r := new(big.Int).SetBytes(signature[:32])
+		s := new(big.Int).SetBytes(signature[32:])
+		return func(input []byte) bool {
+			digest := sha256.Sum256(input)
+			return ecdsa.Verify(publicKey, digest[:], r, s)
 		}
-		yBytes, err := base64.RawURLEncoding.DecodeString(yStr)
-		if err != nil {
-			t.Fatalf("%s: decode JWK y: %v", name, err)
+	case *mldsa.PublicKey:
+		return func(input []byte) bool {
+			return mldsa.Verify(publicKey, input, signature, nil) == nil
 		}
-		pub := parseP256JWK(t, xBytes, yBytes)
-
-		// Decode the 64-byte raw ES256 signature (r || s, each 32 bytes).
-		sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-		if err != nil {
-			t.Fatalf("%s: decode signature: %v", name, err)
-		}
-		if len(sig) != 64 {
-			t.Fatalf("%s: signature length = %d, want 64 (ES256 raw r||s)", name, len(sig))
-		}
-
-		// SHA-256 the signing input (ASCII header.payload) and verify.
-		digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-		r := new(big.Int).SetBytes(sig[:32])
-		s := new(big.Int).SetBytes(sig[32:])
-		if !ecdsa.Verify(pub, digest[:], r, s) {
-			t.Fatalf("%s: ES256 signature verification FAILED — token does not verify against JWKS key kid=%q", name, hdr.Kid)
-		}
-		t.Logf("%s: ES256 signature OK (kid=%q, sig-len=64)", name, hdr.Kid)
+	default:
+		t.Fatalf("unsupported public key type %T", key)
+		return nil
 	}
 }
 
 // TestJWKSSignatureTamperDetection is the negative companion to
 // TestJWKSSignatureVerification: it mutates a single byte in the id_token
-// payload and asserts that ecdsa.Verify returns false. This confirms that the
+// payload and checks that signature verification fails. This confirms that the
 // verification logic actually catches forged/corrupted tokens and is not a no-op
 // that always returns true.
 //
@@ -709,74 +698,11 @@ func TestJWKSSignatureTamperDetection(t *testing.T) {
 		t.Fatalf("token response missing id_token: %s", body)
 	}
 
-	// Parse the id_token into header / payload / signature parts.
 	parts := strings.Split(tok.IDToken, ".")
-	if len(parts) != 3 {
-		t.Fatalf("id_token is not a 3-part compact JWT (got %d parts)", len(parts))
+	verify := tokenSignatureVerifier(t, parts, readSigningJWKS(t))
+	if !verify([]byte(parts[0] + "." + parts[1])) {
+		t.Fatal("the original token signature must verify before the tamper test")
 	}
-
-	// Decode the header to find the kid and verify alg.
-	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		t.Fatalf("decode id_token header: %v", err)
-	}
-	var hdr struct {
-		Alg string `json:"alg"`
-		Kid string `json:"kid"`
-	}
-	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
-		t.Fatalf("unmarshal id_token header: %v", err)
-	}
-	if hdr.Alg != "ES256" {
-		t.Fatalf("alg = %q, want ES256", hdr.Alg)
-	}
-
-	// Fetch JWKS and reconstruct the public key.
-	jwksResp, err := http.Get(baseURL() + "/jwks.json")
-	if err != nil {
-		t.Fatalf("GET /jwks.json: %v", err)
-	}
-	defer jwksResp.Body.Close()
-	var jwks struct {
-		Keys []struct {
-			Kid string `json:"kid"`
-			X   string `json:"x"`
-			Y   string `json:"y"`
-		} `json:"keys"`
-	}
-	if err := json.NewDecoder(jwksResp.Body).Decode(&jwks); err != nil {
-		t.Fatalf("decode JWKS: %v", err)
-	}
-	var xStr, yStr string
-	for _, k := range jwks.Keys {
-		if k.Kid == hdr.Kid {
-			xStr, yStr = k.X, k.Y
-			break
-		}
-	}
-	if xStr == "" {
-		t.Fatalf("kid %q not found in JWKS", hdr.Kid)
-	}
-	xBytes, err := base64.RawURLEncoding.DecodeString(xStr)
-	if err != nil {
-		t.Fatalf("decode JWK x: %v", err)
-	}
-	yBytes, err := base64.RawURLEncoding.DecodeString(yStr)
-	if err != nil {
-		t.Fatalf("decode JWK y: %v", err)
-	}
-	pub := parseP256JWK(t, xBytes, yBytes)
-
-	// Decode the signature (unchanged — we only corrupt the payload).
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		t.Fatalf("decode signature: %v", err)
-	}
-	if len(sig) != 64 {
-		t.Fatalf("signature length = %d, want 64", len(sig))
-	}
-	r := new(big.Int).SetBytes(sig[:32])
-	s := new(big.Int).SetBytes(sig[32:])
 
 	// Decode the payload, flip one byte, and re-encode it.
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
@@ -791,11 +717,9 @@ func TestJWKSSignatureTamperDetection(t *testing.T) {
 
 	// Verify that the tampered signing input (header.tamperedPayload) does NOT
 	// validate against the original signature and public key.
-	tamperedDigest := sha256.Sum256([]byte(parts[0] + "." + tamperedPayload))
-	if ecdsa.Verify(pub, tamperedDigest[:], r, s) {
-		t.Fatal("ecdsa.Verify returned true for a tampered payload — signature verification is broken")
+	if verify([]byte(parts[0] + "." + tamperedPayload)) {
+		t.Fatal("signature verification accepted a tampered payload")
 	}
-	t.Log("tamper test PASS: mutated payload correctly rejected by ecdsa.Verify")
 }
 
 // TestAuthorizeUnregisteredRedirectRejected enforces the exact-match redirect
@@ -816,17 +740,4 @@ func TestAuthorizeUnregisteredRedirectRejected(t *testing.T) {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		t.Errorf("authorize with bad redirect_uri returned %d — expected a client error, not success", resp.StatusCode)
 	}
-}
-
-func parseP256JWK(t *testing.T, x, y []byte) *ecdsa.PublicKey {
-	t.Helper()
-	if len(x) != 32 || len(y) != 32 {
-		t.Fatal("invalid P-256 JWK coordinate length")
-	}
-	encoded := append(append([]byte{4}, x...), y...)
-	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), encoded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pub
 }

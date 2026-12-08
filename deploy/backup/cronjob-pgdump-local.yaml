@@ -4,8 +4,8 @@
 #
 # harbor-pgdump ships offsite to R2/S3 and is the real disaster-recovery
 # mechanism, but it cannot run until object-storage credentials are issued.
-# This CronJob needs no credentials, so it gives the cluster a recovery point
-# today instead of whenever those arrive.
+# The local CronJob needs the PostgreSQL credential and an age public recipient.
+# The recovery identity is held outside the cluster.
 #
 # WHAT IT DOES NOT PROTECT AGAINST
 #
@@ -84,6 +84,8 @@ spec:
             app.kubernetes.io/part-of: harbor
         spec:
           restartPolicy: OnFailure
+          imagePullSecrets:
+            - name: ghcr-pull
           securityContext:
             runAsNonRoot: true
             runAsUser: 999
@@ -93,44 +95,49 @@ spec:
               type: RuntimeDefault
           containers:
             - name: pgdump
-              image: postgres:16.14-bookworm@sha256:92620daddcd947f8d5ab5ba66e848702fe443d87fed30c4cea8e389fd78dfc55
+              image: ghcr.io/harbor-auth/harbor/harbor-backup@sha256:0000000000000000000000000000000000000000000000000000000000000000
               imagePullPolicy: IfNotPresent
               command:
-                - /bin/sh
+                - /bin/bash
                 - -euc
                 - |
+                  set -o pipefail
+                  umask 077
+                  [[ "$BACKUP_AGE_RECIPIENT" =~ ^age1pq1[0-9a-z]+$ ]]
                   STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-                  DEST="/backups/harbor-${STAMP}.dump"
+                  DEST="/backups/harbor-${STAMP}.dump.age"
                   KEEP="${RETAIN_COPIES:-14}"
 
                   echo "[$(date -u +%FT%TZ)] dumping ${PGDATABASE} -> ${DEST}"
-                  # Write to a .partial name first and rename only on success,
-                  # so an interrupted run can never leave a truncated file that
-                  # later looks like a valid recovery point.
-                  pg_dump --format=custom --no-password > "${DEST}.partial"
+                  # Stream encryption keeps plaintext off the volume. Publish only
+                  # after both pg_dump and age succeed.
+                  pg_dump --format=custom --no-password \
+                    | age --encrypt --recipient "$BACKUP_AGE_RECIPIENT" > "${DEST}.partial"
                   mv "${DEST}.partial" "${DEST}"
-
-                  # Prove the dump is readable before it is allowed to count
-                  # towards retention. A dump that cannot be listed cannot be
-                  # restored, and finding that out during an incident is too
-                  # late.
-                  pg_restore --list "${DEST}" > /dev/null
-                  echo "[$(date -u +%FT%TZ)] verified $(du -h "${DEST}" | cut -f1) ${DEST}"
 
                   # Retain by count, not age: if the job breaks for a fortnight,
                   # age-based pruning would delete the last good copy while
                   # producing no new ones.
                   cd /backups
-                  ls -1t harbor-*.dump 2>/dev/null | tail -n "+$((KEEP + 1))" | while read -r old; do
+                  ls -1t harbor-*.dump.age 2>/dev/null | tail -n "+$((KEEP + 1))" | while read -r old; do
                     echo "[$(date -u +%FT%TZ)] pruning ${old}"
                     rm -f -- "${old}"
                   done
 
                   # Clear any .partial left by a previously killed run.
-                  find . -name 'harbor-*.dump.partial' -mmin +120 -delete 2>/dev/null || true
+                  find . -name 'harbor-*.dump.age.partial' -mmin +120 -delete 2>/dev/null || true
 
-                  echo "[$(date -u +%FT%TZ)] done; $(ls -1 harbor-*.dump | wc -l) copies retained"
+                  echo "[$(date -u +%FT%TZ)] done; $(ls -1 harbor-*.dump.age | wc -l) copies retained"
               env:
+                - name: BACKUP_AGE_RECIPIENT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: harbor-backup-recipient
+                      key: recipient
+                - name: PGSSLMODE
+                  value: verify-full
+                - name: PGSSLROOTCERT
+                  value: /var/run/secrets/postgresql/ca.crt
                 - name: PGHOST
                   value: harbor-postgresql.harbor.svc.cluster.local
                 - name: PGPORT
@@ -161,11 +168,20 @@ spec:
                   cpu: 500m
                   memory: 512Mi
               volumeMounts:
+                - name: postgresql-ca
+                  mountPath: /var/run/secrets/postgresql
+                  readOnly: true
                 - name: backups
                   mountPath: /backups
                 - name: tmp
                   mountPath: /tmp
           volumes:
+            - name: postgresql-ca
+              secret:
+                secretName: harbor-postgresql-tls
+                items:
+                  - key: ca.crt
+                    path: ca.crt
             - name: backups
               persistentVolumeClaim:
                 claimName: harbor-backup-local

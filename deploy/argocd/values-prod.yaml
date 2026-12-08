@@ -24,7 +24,12 @@ global:
     registry: ghcr.io/harbor-auth/harbor
     pullPolicy: IfNotPresent
     sourceRevision: 0d3e145d57d544fce3783a8d66ffb84d0643fdda
+  redisTLS:
+    secretName: harbor-redis-tls
+  serviceTLS:
+    enabled: true
   postgresTLS:
+    requireHybridTLS: true
     enabled: true
     secretName: harbor-postgresql-tls
     mountPath: /var/run/secrets/postgresql
@@ -32,6 +37,7 @@ global:
 # fail-closed region middleware resolves them instead of 400-rejecting.
 region: EU
 hot:
+  signingAlgorithm: ML-DSA-44
   image:
     digest: sha256:065079ad90d3c4e3824b030dbd45b3648473a8aef01c207a1390368c7df698d2
   # Single node — one replica. HPA/PDB are meaningless here and are disabled.
@@ -60,6 +66,7 @@ hot:
   kms:
     provider: openbao
     openbao:
+      requireHybridTLS: true
       address: https://openbao.openbao.svc:8200
       kubernetesRole: harbor-hot
       transitMount: transit

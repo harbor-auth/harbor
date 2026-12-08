@@ -69,7 +69,7 @@ type errorSigner struct{ err error }
 
 func (e errorSigner) Sign(_ []byte) ([]byte, error) { return nil, e.err }
 func (e errorSigner) KeyID() string                 { return "test-kid" }
-func (e errorSigner) PublicJWK() crypto.JWK         { return crypto.JWK{} }
+func (e errorSigner) PublicJWK() crypto.JWK         { return crypto.JWK{Alg: crypto.SigningES256} }
 
 // countingSigner fails after N successful calls, to exercise partial-issue paths.
 type countingSigner struct {

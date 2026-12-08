@@ -36,7 +36,7 @@ func NewDBRotationStore(keyStore SigningKeyStore, region string) *DBRotationStor
 // state. The public JWK is re-encoded as PKIX DER for storage; the wrapped
 // private key bytes (nil for HSM-backed signers) are stored as-is.
 func (s *DBRotationStore) Create(ctx context.Context, key crypto.NewKeyMaterial) error {
-	pub, err := key.PublicJWK.ToPublicKey()
+	pub, err := key.PublicJWK.SigningPublicKey()
 	if err != nil {
 		return fmt.Errorf("rotationstore: parse public JWK for kid %q: %w", key.Kid, err)
 	}

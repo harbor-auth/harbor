@@ -75,7 +75,8 @@ func NewUserKeyProviderFromEnv() (KeyProvider, error) {
 			mount = "transit"
 		}
 		client, err := NewOpenBaoKMSClient(OpenBaoKMSConfig{
-			Address: os.Getenv("OPENBAO_ADDR"), Role: os.Getenv("OPENBAO_KUBERNETES_ROLE"),
+			RequireHybridTLS: os.Getenv("OPENBAO_REQUIRE_HYBRID_TLS") == "true",
+			Address:          os.Getenv("OPENBAO_ADDR"), Role: os.Getenv("OPENBAO_KUBERNETES_ROLE"),
 			TokenPath: os.Getenv("OPENBAO_TOKEN_PATH"), CACertPath: os.Getenv("OPENBAO_CACERT"), TransitMount: mount,
 		})
 		if err != nil {

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-webauthn/webauthn/protocol/webauthncose"
 	gowebauthn "github.com/go-webauthn/webauthn/webauthn"
 )
 
@@ -44,6 +45,9 @@ func TestService_BeginRegistration(t *testing.T) {
 	}
 	if options == nil || len(options.Response.Challenge) == 0 {
 		t.Fatal("expected non-empty creation options with a challenge")
+	}
+	if offered := options.Response.Parameters; len(offered) == 0 || offered[0].Algorithm != webauthncose.AlgMLDSA44 {
+		t.Fatalf("expected ML-DSA-44 as the preferred WebAuthn algorithm, got %v", offered)
 	}
 	if key == "" {
 		t.Fatal("expected a non-empty session key")

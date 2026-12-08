@@ -3,6 +3,8 @@ package clients
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/x509"
 	"fmt"
 	"time"
@@ -118,6 +120,7 @@ func (l *SigningKeyLoader) wrapSigner(ctx context.Context, signer crypto.Signer)
 	if err != nil {
 		return nil, fmt.Errorf("signingkeyloader: marshal private key: %w", err)
 	}
+	defer clear(privDER)
 	wrapped, err := l.kp.WrapKey(ctx, l.region, signingKeyPurpose, privDER)
 	if err != nil {
 		return nil, fmt.Errorf("signingkeyloader: wrap private key: %w", err)
@@ -155,15 +158,22 @@ func (l *SigningKeyLoader) reconstructSigner(ctx context.Context, key SigningKey
 	if err != nil {
 		return nil, fmt.Errorf("unwrap private key: %w", err)
 	}
+	defer clear(privDER)
 	privAny, err := x509.ParsePKCS8PrivateKey(privDER)
 	if err != nil {
 		return nil, fmt.Errorf("parse PKCS#8 private key: %w", err)
 	}
-	ecKey, ok := privAny.(*ecdsa.PrivateKey)
-	if !ok {
-		return nil, fmt.Errorf("expected *ecdsa.PrivateKey, got %T", privAny)
+	switch key := privAny.(type) {
+	case *ecdsa.PrivateKey:
+		if key.Curve != elliptic.P256() {
+			return nil, fmt.Errorf("expected P-256 signing key")
+		}
+		return crypto.NewSignerFromKey(key), nil
+	case *mldsa.PrivateKey:
+		return crypto.NewMLDSASignerFromKey(key)
+	default:
+		return nil, fmt.Errorf("unsupported private signing key type %T", privAny)
 	}
-	return crypto.NewSignerFromKey(ecKey), nil
 }
 
 // NewPrivateKeyWrapper returns a callback for crypto.KeyRotator.

@@ -87,11 +87,23 @@ spec:
           type: RuntimeDefault
       containers:
         - name: postgresql
-          image: postgres:16.15-bookworm@sha256:bb3e1a57e5407e0a5280b4211980a5e537f4abd234a87014ac979849a78dd825
+          image: postgres:18.4-trixie@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
           imagePullPolicy: IfNotPresent
+          command: [/bin/sh, -ec]
           args:
+            - |
+              if [ -f /var/lib/postgresql/data/pgdata/PG_VERSION ] && [ ! -f "$PGDATA/PG_VERSION" ]; then
+                echo "Prepare the PostgreSQL 18 data directory before starting this workload." >&2
+                exit 1
+              fi
+              exec docker-entrypoint.sh postgres "$@"
+            - postgres
             - -c
             - ssl=on
+            - -c
+            - ssl_min_protocol_version=TLSv1.3
+            - -c
+            - ssl_groups=X25519MLKEM768
             - -c
             - ssl_cert_file=/etc/postgresql/tls/tls.crt
             - -c
@@ -110,7 +122,7 @@ spec:
             - name: POSTGRES_PASSWORD_FILE
               value: /etc/postgresql/auth/password
             - name: PGDATA
-              value: /var/lib/postgresql/data/pgdata
+              value: /var/lib/postgresql/data/pgdata-18
           ports:
             - name: postgresql
               containerPort: 5432

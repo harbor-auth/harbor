@@ -14,7 +14,7 @@
 //
 //	HARBOR_MGMT_E2E_BASE_URL  base URL of a running harbor-mgmt (default :8081)
 //	HARBOR_E2E_DATABASE_URL   pgx URL to the same Postgres harbor-mgmt writes to
-//	HARBOR_E2E_REGION         region to enroll into (default "eu")
+//	HARBOR_E2E_REGION         region to enroll into (default "EU")
 //	HARBOR_E2E_ORIGIN         WebAuthn origin (default the mgmt base URL)
 //
 // Run (example):
@@ -48,7 +48,7 @@ const (
 	enrollPath         = "/enroll"
 	registerBeginPath  = "/webauthn/register/begin"
 	registerFinishPath = "/webauthn/register/finish"
-	defaultEnrollRegn  = "eu"
+	defaultEnrollRegn  = "EU"
 )
 
 // mgmtBaseURL is the base URL of the harbor-mgmt cold-path binary under test.

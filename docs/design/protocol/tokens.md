@@ -16,7 +16,7 @@ Two token classes, chosen deliberately for the privacy/perf trade-off:
 
 | Token | Type | Verified by | Lifetime | Why |
 |---|---|---|---|---|
-| **ID Token** | Asymmetric-signed **JWT** (ES256/EdDSA) | RP, offline via **JWKS** | Short (~5 min) | RPs expect a JWT; standard OIDC. Contains only consented claims + PPID `sub`. (We deliberately pick **ES256/EdDSA** over RS256 for smaller tokens/signatures and faster verification.) |
+| **ID Token** | Asymmetric-signed **JWT** (ML-DSA-44 in production) | RP, offline via **JWKS** | Short (~5 min) | RPs expect a JWT; standard OIDC. Contains only consented claims + PPID `sub`. |
 | **Access Token** | **Asymmetric JWT** (default) *or* **opaque reference** (privacy-max mode) | Resource server via JWKS *or* introspection | Short (~5–15 min) | JWT = **zero DB hit on the hot path** → millions/sec cheaply. Opaque = revocable/introspectable for high-sensitivity RPs. RP chooses per-client. |
 | **Refresh Token** | **Opaque, rotating**, one-time-use | Harbor only, DB-backed | Long, sliding | Enables revocation & session management; rotation detects theft. Not on the hot path. |
 

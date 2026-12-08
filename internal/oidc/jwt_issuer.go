@@ -15,7 +15,7 @@ import (
 // idTokenTTLSeconds is the ID token lifetime (10 min; docs/DESIGN.md §3.5).
 const idTokenTTLSeconds = 600
 
-// jwtHeader is the fixed JOSE header for Harbor's ES256 JWTs. Field order
+// jwtHeader is the fixed JOSE header for Harbor's JWTs. Field order
 // (alg, typ, kid) is fixed for byte-stable golden vectors.
 type jwtHeader struct {
 	Alg string `json:"alg"`
@@ -51,9 +51,8 @@ type accessTokenClaims struct {
 	JTI      string `json:"jti"`
 }
 
-// JWTIssuer implements [TokenIssuer] by minting real ES256-signed JWTs. The
-// [crypto.Signer] holds the private key (HSM in prod, in-process in dev), so
-// the /token exchange logic never touches key material.
+// JWTIssuer implements [TokenIssuer] by minting asymmetrically signed JWTs.
+// The /token exchange delegates all signing to the configured key.
 type JWTIssuer struct {
 	signer crypto.Signer
 	keys   crypto.SigningKeySource
@@ -150,8 +149,12 @@ func (j *JWTIssuer) Issue(ctx context.Context, p IssueParams) (IssuedTokens, err
 // signJWT builds and signs a compact JWT (header.payload.sig). typ is the JOSE
 // header "typ" ("JWT" for ID tokens, "at+JWT" for access tokens per RFC 9068).
 func (j *JWTIssuer) signJWT(typ string, claims any) (string, error) {
+	alg := j.signer.PublicJWK().Alg
+	if alg != crypto.SigningES256 && alg != crypto.SigningMLDSA44 {
+		return "", fmt.Errorf("jwt: unsupported signing algorithm %q", alg)
+	}
 	headerJSON, err := json.Marshal(jwtHeader{
-		Alg: "ES256",
+		Alg: alg,
 		Typ: typ,
 		Kid: j.signer.KeyID(),
 	})
