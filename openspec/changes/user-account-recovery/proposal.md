@@ -1,48 +1,45 @@
-# Proposal: User account recovery (fail-closed Phase 1)
+# Proposal: Account recovery with email, passkeys, and authenticator apps
 
 ## Problem
 
-Harbor authenticates with passkeys (§4.4), but a user who loses **all** their
-authenticators has **no recovery path** — the account is lost. Recovery is the
-attacker's favourite bypass, so it must be fail-closed, store no
-operator-usable secret, and audit every attempt. The shipped
-`users.recovery_required` fail-closed guard exists, but there is no
-recovery-factor storage or ceremony behind it.
+People who lose a passkey may have access to their inbox or a previously
+enrolled authenticator app, while a saved recovery code may be unavailable.
+Harbor currently has a saved-code recovery endpoint and an enrollment-only
+session. Authenticator apps are available for MFA, with separate verification
+for sign-in step-up.
 
-## Proposed Solution
+## Proposed solution
 
-1. **Recovery codes (`0015_recovery_codes`)** — generate single-use codes;
-   store only a **salted SHA-256 hash** (plaintext shown once, never persisted).
-   A consumed code is marked used and cannot be replayed.
-2. **Fallback authenticators** — allow multiple passkeys and a hardware key as
-   independent recovery factors via the shipped WebAuthn registration path.
-3. **Recovery ceremony** — a valid unused code or a fallback authenticator
-   re-establishes an authenticated session but **requires enrolling a fresh
-   passkey** before clearing `recovery_required`; the account stays fail-closed
-   until a new strong factor is in place.
-4. **Rate-limited, audited, region-pinned** — recovery is rate-limited,
-   region-pinned, metered aggregate-only, and emits `user-audit-trail` events
-   (`auth.recovery_begin` / `auth.recovery_succeeded` / `auth.recovery_failed`).
+- Offer ordinary sign-in with any working passkey first. Personal signup
+  can use delayed email recovery after disclosing the inbox risk. Alert
+  immediately, support cancellation and wait at least 15 minutes from
+  mail service acceptance before sending the code.
+- Offer protected recovery with any two different methods enabled in
+  advance from email, an authenticator app and offline account codes.
+  A verified backup address counts as email. Notify both addresses.
+- Require protection on the entire identity of each Cloud business user.
+  A tested spare key or confirmed offline codes qualify. Business owners
+  may instead verify a second email and opt into using both addresses.
+  Alert both, wait 15 minutes after both alerts are accepted and require
+  distinct codes from both inboxes. Offer the app as a skippable way to
+  recover faster during setup and after recovery. Check readiness
+  through authenticated token introspection for the business client.
+- Use one regional request and browser cookie through replacement. Full
+  replacement retires old keys and sessions. Restart login from the
+  trusted app entry point.
 
-## Non-Goals
+## Scope and rollout
 
-- Social / M-of-N / guardian recovery — deferred to a later wave (own threat
-  model).
-- Operator-initiated recovery or any operator-readable recovery secret —
-  forbidden; the operator must never be able to recover an account.
-- Email/SMS one-time-link recovery as a primary factor — out of scope for
-  Phase 1 (and email is relay-masked; §7.5).
-- Weakening `recovery_required` — recovery clears it only after a fresh passkey
-  is enrolled.
+This is a prelaunch breaking change. Rehearse the cutover with isolated
+fixtures and retire old recovery paths. Preserve account
+links and Cloud memberships. Align the design and signup specifications
+before implementation. Exclude employer-managed recovery, SMS, social
+recovery and operator resets.
 
-## Success Criteria
+## Acceptance
 
-- [ ] `recovery_codes` table (migration 0015): `user_id`, `code_hash`, `used_at`, `created_at`; unique `(user_id, code_hash)`.
-- [ ] Codes are single-use; a replayed/consumed code is rejected; consume is atomic/race-safe.
-- [ ] Only a **salted SHA-256 hash** is stored; plaintext is shown once and never persisted; secrets are not operator-readable.
-- [ ] Fallback authenticators (additional passkey / hardware key) work as independent recovery factors.
-- [ ] Recovery re-authenticates but keeps the account `recovery_required` until a fresh passkey is enrolled.
-- [ ] Recovery is rate-limited, region-pinned, metered aggregate-only, and audited.
-- [ ] No cross-user code satisfies another user; endpoints do not leak whether a user/code exists.
-- [ ] Social/M-of-N recovery is **not** included.
-- [ ] `make agent-check` clean.
+Verify the lost-phone and lost-inbox paths, timing, cancellation,
+cross-browser races, recovery settings and invalidation of business tokens using a local relying party fixture.
+An owner can skip the prompt and use both verified inboxes. A single
+inbox can never restore a business identity, including through personal
+sign-in.
