@@ -77,7 +77,7 @@ docs/plans/         → future WHAT — intent not yet built
 | [observability-metrics](plans/observability-metrics.md) | building on Weft (`feat_6bfb679c`) | §6.5, §5, §11.2 | `internal/telemetry/`, `internal/oidcapi/`, `internal/mgmtapi/` |
 | [user-audit-trail](plans/user-audit-trail.md) | building on Weft (`feat_c2d5e191`, proposed) | §2.1, §4.4, §10, §11.6 | `internal/identity/`, `internal/mgmtapi/`, `db/migrations/` |
 | [discoverable-login](plans/discoverable-login.md) | building on Weft (`feat_12ee5a09`, in_progress) | §9, §11.1, §11.2 | `internal/bff/`, `internal/webauthn/`, `cmd/harbor-mgmt/` |
-| [user-account-recovery](plans/user-account-recovery.md) | building on Weft (blocked) | §11.7, §11.6, §4 | `db/migrations/`, `internal/identity/`, `internal/webauthn/`, `internal/mgmtapi/` |
+| [user-account-recovery](plans/user-account-recovery.md) | draft | §3.5, §4, §7.2, §11 | Personal recovery, business backup requirements and Cloud session checks |
 | [consent-management-ui](plans/consent-management-ui.md) | building on Weft (`feat_28ba9372`, proposed) | §2.1, §11.4, §9 | `internal/bff/`, `internal/mgmtapi/`, `web/` |
 | [compliance-export](plans/compliance-export.md) | building on Weft (`feat_04c21ab3`, proposed) | §11.5, §11.6, §11.2 | `internal/mgmtapi/`, `internal/identity/`, `internal/crypto/` |
 | [email-relay-service](plans/email-relay-service.md) | building on Weft (in_progress) | §7.5, §5, §11.2 | `db/migrations/`, `internal/relay/`, `internal/mgmtapi/`, `cmd/harbor-hot/` |

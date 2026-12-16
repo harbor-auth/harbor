@@ -1,61 +1,75 @@
-# Tasks: User account recovery (fail-closed Phase 1)
+# Tasks: Account recovery with email, passkeys, and authenticator apps
 
-## Prerequisites
+## 1. Policy and enrollment
 
-- [ ] Depends on the shipped passkey/enrollment stack (`user-enrollment` ✅,
-  `webauthn-session-store` ✅) and shipped envelope/hash-at-rest conventions
-  (`envelope-encryption-kms` ✅). Lands after the Gate-1 guardrails
-  (`regional-data-residency-routing`, `observability-metrics`).
-- [ ] **Migration prefix `0015` is reserved** for this change
-  (`db/migrations/0015_recovery_codes.up.sql` / `.down.sql`). Do not reuse
-  `0015` elsewhere (consent-ledger 0011, dynamic-client-registration 0012,
-  user-audit-trail 0013, email-relay-service 0016).
+- [ ] Amend DESIGN to describe the email-only policy, protected recovery,
+      the backup address, the business requirement and the inbox risk.
+      Update the signup requirement to allow a confirmed policy without codes.
+- [ ] Add regional recovery policies and request state. Require a fresh
+      passkey and a tested spare key or confirmed offline codes for business.
+      Accept two preverified addresses instead for owners who choose this
+      option. Verify owner eligibility with Cloud. Offer a skippable app
+      prompt at setup and after recovery. Persist protection across clients.
+- [ ] Use one recovery request and opaque browser cookie from proof entry
+      through recovery-only WebAuthn registration. Keep the login cookie out
+      of recovery and require ordinary sign-in after replacement.
+- [ ] Retire single-code recovery and share policy checks across all routes.
+      Serialize account-wide proof and finish. Commit one key, invalidate
+      siblings and old passkeys, advance session version and queue notices.
+- [ ] Add a recovery settings screen with fresh passkey verification for
+      changes, backup address confirmation and factor lifecycle notifications.
+      Enable confirmed code creation and atomic rotation after signup.
 
-## Implementation
+## 2. Faster recovery
 
-- [ ] Migration `0015_recovery_codes` (up/down): `recovery_codes(user_id,
-  code_hash, used_at, created_at)`, index on `(user_id)`, unique
-  `(user_id, code_hash)`.
-- [ ] `db/queries/recovery_codes.sql` + `make codegen`: insert-batch, atomic
-  consume-by-hash (only if `used_at IS NULL`), count-unused.
-- [ ] `internal/identity/recovery.go`: generate N single-use codes with **≥128
-  bits of entropy each** (so salted SHA-256 at rest is adequate); salted
-  SHA-256 hash at rest; show plaintext once; single-use consume;
-  `recovery_required` lifecycle.
-- [ ] `internal/webauthn/`: register additional passkey / hardware key as a
-  fallback recovery factor (reuse the shipped registration path).
-- [ ] `internal/mgmtapi/recovery.go`: user endpoints — generate/regenerate
-  codes, begin/complete recovery, list registered factors.
-- [ ] Recovery ceremony: accept a valid unused code **or** a fallback
-  authenticator → a **scoped enrollment-only session** that may ONLY enroll a
-  fresh passkey (no consent dashboard, no compliance export, no email change,
-  no other authenticated surface); require the fresh passkey enrollment before
-  clearing `recovery_required`.
-- [ ] Per-user recovery attempt lockout stored in the **regional DB** (not in
-  metrics/counters); enforce region-pinning on all recovery reads/writes.
-- [ ] Rate-limit, region-pin, and meter (aggregate-only) recovery attempts;
-  emit `user-audit-trail` events (begin / success / failure).
+- [ ] Expose additional passkey enrollment and authenticator-app setup in
+      Security. Make saved codes optional for new signups with a usable policy.
+- [ ] Support each pair of email, saved code and authenticator. Count each
+      kind once and keep step-up codes separate.
+      Bind proofs to account and request, enforce shared rate limits, and
+      persist accepted authenticator time steps to reject replay.
 
-## Tests
+## 3. Delayed email recovery
 
-- [ ] A recovery code is single-use — replay/consume-twice is rejected
-  (atomic).
-- [ ] Only a salted hash is stored; the plaintext code is never persisted.
-- [ ] Losing one factor does not lock the account — a fallback authenticator
-  recovers.
-- [ ] The account stays `recovery_required` until a fresh passkey is enrolled.
-- [ ] The post-ceremony session is scoped enrollment-only — attempting any
-  non-enrollment surface (consent dashboard, export, email change) is denied
-  until `recovery_required` is cleared.
-- [ ] Recovery codes carry ≥128 bits of entropy; per-user attempt lockout is
-  enforced from DB state (not derived from metrics).
-- [ ] An invalid / exhausted code fails closed (grants nothing).
-- [ ] Security: recovery secrets are not operator-readable; recovery is
-  rate-limited; no cross-user code satisfies another user; endpoints don't leak
-  existence.
+- [ ] Add a recovery entry point and deliver immediate alerts to verified
+      addresses. Persist acceptance times. Wait at least 15 minutes from
+      acceptance for the selected personal inbox or the later of the two
+      acceptances for a business owner using both inboxes.
+- [ ] Implement cancel confirmation from email and signed-in Security.
+      Serialize cancellation against enrollment and invalidate any unused proof
+      or verified request. Keep existing passkeys and sessions usable.
+- [ ] Send each required address its own distinct code. Add bounded guesses,
+      expiry, same-browser redemption and delivery retry handling. Verify
+      both owner codes together. No downgrade if either fails.
 
-## Validation
+## 4. Business access and prelaunch cutover
 
-- [ ] `go build ./... && go vet ./... && go test ./...`
-- [ ] `make agent-check`
-- [ ] `openspec validate user-account-recovery --strict`
+- [ ] Bind sign-in, authorization and refresh state to the session version.
+      Extend authenticated business introspection with current state and
+      `business_ready`. Test expired, stale, unknown and wrong-client tokens.
+- [ ] Implement the authenticated eligibility and introspection contract.
+      Test a local business client, expired return, fresh login, and old
+      tokens against running Core with isolated persistence.
+- [ ] Rehearse activation and rollback on local fixtures. Verify restored
+      sessions and old mail cannot re-enable weak recovery. Document the
+      release owner's separate coordinated activation and pilot checks.
+
+## 5. Release verification
+
+- [ ] Verify no downgrade via personal settings, app disconnect or old APIs.
+- [ ] Verify signup acknowledgement, management, and app authorization
+      reject the recovery cookie. Verify stale signup or
+      recovery state cannot activate erased accounts or add multiple keys.
+- [ ] Exercise pending, delayed, expired, canceled and restarted requests.
+      Verify link previews, delivery failures, cancellation after issuance
+      and redemption, replay, and cross-browser and cross-account rejection.
+- [ ] Test two-email owner signup and recovery with the app prompt skipped.
+      Check one failed alert, staggered acceptance, one code submitted twice,
+      cancellation from either address and immediate recovery after app setup.
+- [ ] Exercise all three immediate pairs, lost phone and backup privacy.
+      Verify an unverified address cannot receive a code.
+- [ ] Race two requests across replicas. Verify one winner, audit, preserved
+      app connections and rejection of old sessions after completion only.
+      Verify subject continuity, re-enrollment after exhaustion and outages.
+- [ ] Run strict OpenSpec validation, repository checks and recovery
+      integration and end-to-end tests with a local mail capture service.
