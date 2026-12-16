@@ -282,4 +282,4 @@ and session rejection. With recovery paused, protect existing test owners
 using their original keys before enabling recovery. These are rollout
 checks separate from implementation acceptance.
 
-[OpenSpec recovery contract](../../openspec/changes/passkey-recovery-and-owner-protection-er0w0q87/specs/core/spec.md)
+[OpenSpec recovery contract](../../openspec/changes/user-account-recovery/specs/core/spec.md)
