@@ -42,7 +42,12 @@ const { chromium } = require('playwright');
     // Maybe later only hides the prompt. The persisted policy remains email.
     await page.getByRole('button', { name: 'Maybe later' }).click();
     await page.getByText('Setup deferred. Your existing recovery policy is unchanged').waitFor();
-    const skipped = await page.evaluate(async () => (await fetch('/security/recovery/state')).json());
+    const stateResponse = await page.evaluate(async () => {
+      const response = await fetch('/security/recovery/state');
+      return { cacheControl: response.headers.get('cache-control'), state: await response.json() };
+    });
+    assert.match(stateResponse.cacheControl || '', /no-store/i);
+    const skipped = stateResponse.state;
     assert.equal(skipped.policy, 'email');
     assert.equal(skipped.has_backup, false);
     await page.getByRole('button', { name: 'Return to owner recovery setup' }).click();

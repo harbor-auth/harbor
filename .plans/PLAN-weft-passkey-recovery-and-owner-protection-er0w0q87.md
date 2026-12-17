@@ -20,3 +20,11 @@ Resolve the blocking settings gap: authenticated users need a durable, verified 
 3. Correct readiness so business owners need two verified recovery contacts or a genuine spare/active backup factor, and account for exhausted saved codes and stale session versions.
 4. Verify signup persists the verified primary recovery contact and disclosed personal email policy.
 5. Run isolated PostgreSQL/Redis and captured-mail recovery regressions, then `PATH=$HOME/.local/weft-tools/bin:$PATH GOTOOLCHAIN=auto make agent-check`.
+
+## Independent security review task
+
+1. Reconcile the previous review's findings against current runtime, settings, signup, and contract changes.
+2. Trace the concrete production graph and inspect security boundaries: enumeration, browser/origin/CSRF, region, timing, proof use, races, cancellation, erasure, sessions, last backup, and fail-closed behavior.
+3. Run focused unit, database/Redis/mail-worker, settings persistence, and browser integration evidence, including delayed-code delivery and consumption with immediate paths enabled.
+4. Fix any blocking/high issues with regression tests, then update the review document with current evidence.
+5. Run required repository gates, commit, push, and complete the Weft task.

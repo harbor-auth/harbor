@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -69,6 +70,8 @@ func (s *Server) ownerCaller(w http.ResponseWriter, r *http.Request) (uuid.UUID,
 }
 
 func (s *Server) GetOwnerRecoveryState(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	if s.ownerRecovery == nil {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
 		return
@@ -443,11 +446,29 @@ func (s *Server) ownerSettingsMutation(w http.ResponseWriter, r *http.Request) b
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
 		return false
 	}
-	if err := checkPreSessionOrigin(r); err != nil {
+	if err := checkOwnerSettingsOrigin(r); err != nil {
 		s.writeError(w, http.StatusForbidden, "csrf", "same-origin request required")
 		return false
 	}
 	return true
+}
+
+func checkOwnerSettingsOrigin(r *http.Request) error {
+	if fetchSite := r.Header.Get("Sec-Fetch-Site"); fetchSite != "" {
+		if fetchSite != "same-origin" {
+			return errors.New("csrf: settings mutation requires same-origin fetch metadata")
+		}
+		return nil
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return errors.New("csrf: settings mutation requires origin metadata")
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Scheme != "https" || parsed.Host != r.Host || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return errors.New("csrf: settings mutation origin mismatch")
+	}
+	return nil
 }
 
 func ownerRecoveryCodeVerifier(key []byte, region, id, code string) []byte {
