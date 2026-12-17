@@ -16,9 +16,23 @@ import (
 
 	"github.com/google/uuid"
 	db "github.com/harbor-auth/harbor/internal/gen/db"
+	"github.com/harbor-auth/harbor/internal/workers"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+type runtimeRecoveryMailCapture struct {
+	to, subject, body string
+	count             int
+	bodies            []string
+}
+
+func (c *runtimeRecoveryMailCapture) SendMessage(_ context.Context, to, subject, body string) error {
+	c.to, c.subject, c.body = to, subject, body
+	c.count++
+	c.bodies = append(c.bodies, body)
+	return nil
+}
 
 func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
 	ctx := context.Background()
@@ -87,6 +101,7 @@ func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	protocol.WithRecoveryCancellationURL("https://harbor.example/recovery/cancel-confirmation")
 	server := newTestServer(nil).WithRecoveryProtocol(protocol)
 	start := recoveryMutationRequest(http.MethodPost, "/recovery/start", `{"email":"`+email+`"}`)
 	start.Host = "EU"
@@ -109,6 +124,45 @@ func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
 	if browserCookie == nil {
 		t.Fatal("start did not set the browser binding cookie")
 	}
+	mailer := &runtimeRecoveryMailCapture{}
+	dispatcher, err := workers.NewEncryptedRecoveryMailDispatcher(lookupKey, mailer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailStore, err := workers.NewDBRecoveryMailStore(db.New(pool), dispatcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailWorker, err := workers.NewRecoveryMailWorker(mailStore, "EU", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, err := workers.NewDBRecoveryMailCodeScheduler(pool, lookupKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailWorker.WithScheduler(scheduler)
+	if err := mailWorker.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if mailer.count != 1 || mailer.to != email || !strings.Contains(mailer.subject, "recovery") || !strings.Contains(mailer.body, "cancel-confirmation") {
+		t.Fatalf("worker did not deliver alert through captured mail boundary: %+v", mailer)
+	}
+	var acceptedAt pgtype.Timestamptz
+	if err := pool.QueryRow(ctx, `SELECT alert_accepted_at FROM recovery_request_contacts
+		WHERE region='EU' AND contact_id=$1`, contactID).Scan(&acceptedAt); err != nil || !acceptedAt.Valid {
+		t.Fatalf("worker acceptance was not persisted: valid=%v err=%v", acceptedAt.Valid, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE recovery_request_contacts SET alert_accepted_at=now()-interval '16 minutes'
+		WHERE region='EU' AND contact_id=$1`, contactID); err != nil {
+		t.Fatal(err)
+	}
+	if err := mailWorker.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if mailer.count != 2 || !strings.Contains(mailer.bodies[1], "Your Harbor recovery code is:") {
+		t.Fatalf("delayed recovery code was not delivered after the hold: %+v", mailer)
+	}
 
 	status := httptest.NewRequest(http.MethodGet, "/recovery/status", nil)
 	status.Host = "EU"
@@ -125,28 +179,13 @@ func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
 	if public.State != "pending" {
 		t.Fatalf("status state=%q, want pending", public.State)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE recovery_request_contacts SET alert_accepted_at=now()-interval '16 minutes'
-		WHERE region='EU' AND contact_id=$1`, contactID); err != nil {
-		t.Fatal(err)
-	}
 	var requestID pgtype.UUID
 	if err := pool.QueryRow(ctx, `SELECT id FROM recovery_requests WHERE user_id=$1 AND region='EU' AND state='pending'`,
 		pgtype.UUID{Bytes: userID, Valid: true}).Scan(&requestID); err != nil {
 		t.Fatal(err)
 	}
-	request, err := db.New(pool).GetRecoveryRequestForBrowser(ctx, db.GetRecoveryRequestForBrowserParams{
-		ID: requestID, Region: "EU", BrowserCookieHash: []byte(recoveryBrowserHash(browserCookie.Value)),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	proofCode := "839274"
-	verifier := protocol.emailCodeVerifier(request, pgtype.UUID{Bytes: contactID, Valid: true}, proofCode)
-	if _, err := db.New(pool).StoreRecoveryEmailCodeVerifier(ctx, db.StoreRecoveryEmailCodeVerifierParams{
-		RequestID: requestID, ContactID: pgtype.UUID{Bytes: contactID, Valid: true}, Region: "EU", CodeVerifier: verifier,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	proofCode := strings.TrimSpace(strings.TrimPrefix(mailer.bodies[1], "Your Harbor recovery code is:"))
+	proofCode = strings.Fields(proofCode)[0]
 	proofBody, err := json.Marshal(RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: proofCode}}})
 	if err != nil {
 		t.Fatal(err)

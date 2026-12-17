@@ -12,24 +12,30 @@ import (
 )
 
 const addRecoveryRequestContact = `-- name: AddRecoveryRequestContact :execrows
-INSERT INTO recovery_request_contacts(request_id,user_id,region,contact_id)
-SELECT r.id,r.user_id,r.region,c.id
+INSERT INTO recovery_request_contacts(request_id,user_id,region,contact_id,code_required)
+SELECT r.id,r.user_id,r.region,c.id,$1
 FROM recovery_requests r
 JOIN recovery_contacts c ON c.user_id=r.user_id AND c.region=r.region
 JOIN users u ON u.id=r.user_id AND u.region=r.region
-WHERE r.id=$1 AND r.region=$2
- AND c.id=$3 AND c.active AND c.verified_at IS NOT NULL
+WHERE r.id=$2 AND r.region=$3
+ AND c.id=$4 AND c.active AND c.verified_at IS NOT NULL
  AND r.state='pending' AND r.expires_at>now()
 `
 
 type AddRecoveryRequestContactParams struct {
-	RequestID pgtype.UUID `json:"request_id"`
-	Region    string      `json:"region"`
-	ContactID pgtype.UUID `json:"contact_id"`
+	CodeRequired bool        `json:"code_required"`
+	RequestID    pgtype.UUID `json:"request_id"`
+	Region       string      `json:"region"`
+	ContactID    pgtype.UUID `json:"contact_id"`
 }
 
 func (q *Queries) AddRecoveryRequestContact(ctx context.Context, arg AddRecoveryRequestContactParams) (int64, error) {
-	result, err := q.db.Exec(ctx, addRecoveryRequestContact, arg.RequestID, arg.Region, arg.ContactID)
+	result, err := q.db.Exec(ctx, addRecoveryRequestContact,
+		arg.CodeRequired,
+		arg.RequestID,
+		arg.Region,
+		arg.ContactID,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -352,6 +358,54 @@ func (q *Queries) FindRecoveryRequestForBrowser(ctx context.Context, arg FindRec
 	return i, err
 }
 
+const findRecoveryRequestForCancellation = `-- name: FindRecoveryRequestForCancellation :one
+SELECT r.id, r.user_id FROM recovery_requests r
+JOIN recovery_request_contacts rc ON rc.request_id=r.id AND rc.user_id=r.user_id AND rc.region=r.region
+JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.region=$1 AND rc.cancellation_token_hash=$2
+ AND r.expires_at>now() AND r.state IN ('pending','verified')
+`
+
+type FindRecoveryRequestForCancellationParams struct {
+	Region    string `json:"region"`
+	TokenHash []byte `json:"token_hash"`
+}
+
+type FindRecoveryRequestForCancellationRow struct {
+	ID     pgtype.UUID `json:"id"`
+	UserID pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) FindRecoveryRequestForCancellation(ctx context.Context, arg FindRecoveryRequestForCancellationParams) (FindRecoveryRequestForCancellationRow, error) {
+	row := q.db.QueryRow(ctx, findRecoveryRequestForCancellation, arg.Region, arg.TokenHash)
+	var i FindRecoveryRequestForCancellationRow
+	err := row.Scan(&i.ID, &i.UserID)
+	return i, err
+}
+
+const getAcceptedRecoveryAlertPayload = `-- name: GetAcceptedRecoveryAlertPayload :one
+SELECT d.payload_encrypted FROM recovery_mail_deliveries d
+JOIN recovery_requests r ON r.id=d.request_id AND r.user_id=d.user_id AND r.region=d.region
+JOIN recovery_request_contacts rc ON rc.request_id=r.id AND rc.user_id=r.user_id AND rc.region=r.region AND rc.contact_id=d.contact_id
+JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE d.request_id=$1 AND d.contact_id=$2 AND d.region=$3
+ AND d.message_kind='alert' AND d.accepted_at IS NOT NULL AND r.state='pending' AND r.expires_at>now()
+ORDER BY d.accepted_at DESC LIMIT 1
+`
+
+type GetAcceptedRecoveryAlertPayloadParams struct {
+	RequestID pgtype.UUID `json:"request_id"`
+	ContactID pgtype.UUID `json:"contact_id"`
+	Region    string      `json:"region"`
+}
+
+func (q *Queries) GetAcceptedRecoveryAlertPayload(ctx context.Context, arg GetAcceptedRecoveryAlertPayloadParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getAcceptedRecoveryAlertPayload, arg.RequestID, arg.ContactID, arg.Region)
+	var payload_encrypted []byte
+	err := row.Scan(&payload_encrypted)
+	return payload_encrypted, err
+}
+
 const getAccountSecurityState = `-- name: GetAccountSecurityState :one
 
 SELECT s.user_id, s.region, s.recovery_policy, s.policy_version, s.session_version, s.business_protected, s.updated_at FROM account_security_state s
@@ -536,6 +590,37 @@ func (q *Queries) GetRecoveryRequestForBrowser(ctx context.Context, arg GetRecov
 	return i, err
 }
 
+const getRecoveryRequestForCodeMail = `-- name: GetRecoveryRequestForCodeMail :one
+SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.id=$1 AND r.region=$2 AND r.state='pending' AND r.expires_at>now()
+ AND r.policy_version=(SELECT s.policy_version FROM account_security_state s WHERE s.user_id=r.user_id AND s.region=r.region)
+`
+
+type GetRecoveryRequestForCodeMailParams struct {
+	ID     pgtype.UUID `json:"id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) GetRecoveryRequestForCodeMail(ctx context.Context, arg GetRecoveryRequestForCodeMailParams) (RecoveryRequest, error) {
+	row := q.db.QueryRow(ctx, getRecoveryRequestForCodeMail, arg.ID, arg.Region)
+	var i RecoveryRequest
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Region,
+		&i.BrowserCookieHash,
+		&i.PolicyVersion,
+		&i.State,
+		&i.StartedAt,
+		&i.ExpiresAt,
+		&i.VerifiedAt,
+		&i.RegistrationExpiresAt,
+		&i.CompletedAt,
+		&i.CanceledAt,
+	)
+	return i, err
+}
+
 const listActiveRecoveryContacts = `-- name: ListActiveRecoveryContacts :many
 SELECT c.id, c.user_id, c.region, c.address_hash, c.address_encrypted, c.verified_at, c.role, c.active, c.created_at FROM recovery_contacts c JOIN users u ON u.id=c.user_id AND u.region=c.region
 WHERE c.user_id=$1 AND c.region=$2 AND c.active AND c.verified_at IS NOT NULL ORDER BY c.role
@@ -577,7 +662,7 @@ func (q *Queries) ListActiveRecoveryContacts(ctx context.Context, arg ListActive
 }
 
 const listRecoveryRequestContacts = `-- name: ListRecoveryRequestContacts :many
-SELECT rc.request_id, rc.user_id, rc.region, rc.contact_id, rc.alert_accepted_at, rc.code_verifier, rc.code_expires_at, rc.code_consumed_at, rc.created_at, c.address_encrypted, c.address_hash, c.role
+SELECT rc.request_id, rc.user_id, rc.region, rc.contact_id, rc.alert_accepted_at, rc.code_verifier, rc.code_expires_at, rc.code_consumed_at, rc.created_at, rc.cancellation_token_hash, rc.code_required, c.address_encrypted, c.address_hash, c.role
 FROM recovery_request_contacts rc
 JOIN recovery_contacts c ON c.id=rc.contact_id AND c.user_id=rc.user_id AND c.region=rc.region
 JOIN recovery_requests r ON r.id=rc.request_id AND r.user_id=rc.user_id AND r.region=rc.region
@@ -592,18 +677,20 @@ type ListRecoveryRequestContactsParams struct {
 }
 
 type ListRecoveryRequestContactsRow struct {
-	RequestID        pgtype.UUID        `json:"request_id"`
-	UserID           pgtype.UUID        `json:"user_id"`
-	Region           string             `json:"region"`
-	ContactID        pgtype.UUID        `json:"contact_id"`
-	AlertAcceptedAt  pgtype.Timestamptz `json:"alert_accepted_at"`
-	CodeVerifier     []byte             `json:"code_verifier"`
-	CodeExpiresAt    pgtype.Timestamptz `json:"code_expires_at"`
-	CodeConsumedAt   pgtype.Timestamptz `json:"code_consumed_at"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	AddressEncrypted []byte             `json:"address_encrypted"`
-	AddressHash      []byte             `json:"address_hash"`
-	Role             string             `json:"role"`
+	RequestID             pgtype.UUID        `json:"request_id"`
+	UserID                pgtype.UUID        `json:"user_id"`
+	Region                string             `json:"region"`
+	ContactID             pgtype.UUID        `json:"contact_id"`
+	AlertAcceptedAt       pgtype.Timestamptz `json:"alert_accepted_at"`
+	CodeVerifier          []byte             `json:"code_verifier"`
+	CodeExpiresAt         pgtype.Timestamptz `json:"code_expires_at"`
+	CodeConsumedAt        pgtype.Timestamptz `json:"code_consumed_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	CancellationTokenHash []byte             `json:"cancellation_token_hash"`
+	CodeRequired          bool               `json:"code_required"`
+	AddressEncrypted      []byte             `json:"address_encrypted"`
+	AddressHash           []byte             `json:"address_hash"`
+	Role                  string             `json:"role"`
 }
 
 func (q *Queries) ListRecoveryRequestContacts(ctx context.Context, arg ListRecoveryRequestContactsParams) ([]ListRecoveryRequestContactsRow, error) {
@@ -625,6 +712,8 @@ func (q *Queries) ListRecoveryRequestContacts(ctx context.Context, arg ListRecov
 			&i.CodeExpiresAt,
 			&i.CodeConsumedAt,
 			&i.CreatedAt,
+			&i.CancellationTokenHash,
+			&i.CodeRequired,
 			&i.AddressEncrypted,
 			&i.AddressHash,
 			&i.Role,
@@ -717,10 +806,20 @@ func (q *Queries) MarkRecoveryAlertAccepted(ctx context.Context, arg MarkRecover
 	return result.RowsAffected(), nil
 }
 
-const markRecoveryMailAccepted = `-- name: MarkRecoveryMailAccepted :execrows
-UPDATE recovery_mail_deliveries d SET accepted_at=now()
-FROM users u WHERE d.id=$1 AND d.region=$2 AND d.user_id=u.id AND d.region=u.region
- AND d.accepted_at IS NULL
+const markRecoveryMailAccepted = `-- name: MarkRecoveryMailAccepted :one
+WITH accepted AS (
+ UPDATE recovery_mail_deliveries d SET accepted_at=now()
+ FROM users u WHERE d.id=$1 AND d.region=$2 AND d.user_id=u.id AND d.region=u.region
+  AND d.accepted_at IS NULL
+ RETURNING d.id,d.region,d.request_id,d.contact_id,d.message_kind
+), alert_accepted AS (
+ UPDATE recovery_request_contacts rc SET alert_accepted_at=now()
+ FROM accepted a JOIN recovery_requests r ON r.id=a.request_id AND r.region=a.region
+ WHERE a.message_kind='alert' AND rc.request_id=a.request_id AND rc.contact_id=a.contact_id
+  AND rc.user_id=r.user_id AND rc.region=r.region AND rc.alert_accepted_at IS NULL
+ RETURNING rc.request_id
+)
+SELECT count(*)::bigint FROM accepted
 `
 
 type MarkRecoveryMailAcceptedParams struct {
@@ -729,11 +828,10 @@ type MarkRecoveryMailAcceptedParams struct {
 }
 
 func (q *Queries) MarkRecoveryMailAccepted(ctx context.Context, arg MarkRecoveryMailAcceptedParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markRecoveryMailAccepted, arg.ID, arg.Region)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+	row := q.db.QueryRow(ctx, markRecoveryMailAccepted, arg.ID, arg.Region)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const markRecoveryRequestVerified = `-- name: MarkRecoveryRequestVerified :execrows
@@ -767,7 +865,7 @@ WHERE r.region=$1 AND r.state='pending' AND r.expires_at>now()
  AND r.policy_version=(SELECT s.policy_version FROM account_security_state s WHERE s.user_id=r.user_id AND s.region=r.region)
  AND NOT EXISTS (SELECT 1 FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region AND x.alert_accepted_at IS NULL)
  AND (SELECT max(x.alert_accepted_at) FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region) <= now()-interval '15 minutes'
- AND rc.code_verifier IS NULL
+ AND rc.code_required AND rc.code_verifier IS NULL
 `
 
 type QueueDueRecoveryCodesRow struct {
@@ -891,6 +989,35 @@ func (q *Queries) RecordRecoveryAuditEvent(ctx context.Context, arg RecordRecove
 		arg.Region,
 	)
 	return err
+}
+
+const setRecoveryCancellationToken = `-- name: SetRecoveryCancellationToken :execrows
+UPDATE recovery_request_contacts rc SET cancellation_token_hash=$1
+FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE rc.request_id=$2 AND rc.contact_id=$3
+ AND rc.user_id=r.user_id AND rc.region=r.region AND rc.region=$4
+ AND r.id=rc.request_id AND r.state='pending' AND r.expires_at>now()
+ AND rc.cancellation_token_hash IS NULL
+`
+
+type SetRecoveryCancellationTokenParams struct {
+	TokenHash []byte      `json:"token_hash"`
+	RequestID pgtype.UUID `json:"request_id"`
+	ContactID pgtype.UUID `json:"contact_id"`
+	Region    string      `json:"region"`
+}
+
+func (q *Queries) SetRecoveryCancellationToken(ctx context.Context, arg SetRecoveryCancellationTokenParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setRecoveryCancellationToken,
+		arg.TokenHash,
+		arg.RequestID,
+		arg.ContactID,
+		arg.Region,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const setRecoveryMailPayload = `-- name: SetRecoveryMailPayload :execrows

@@ -228,10 +228,12 @@ type Querier interface {
 	FindGrantByPPID(ctx context.Context, arg FindGrantByPPIDParams) (Grant, error)
 	FindGrantByUserClient(ctx context.Context, arg FindGrantByUserClientParams) (Grant, error)
 	FindRecoveryRequestForBrowser(ctx context.Context, arg FindRecoveryRequestForBrowserParams) (FindRecoveryRequestForBrowserRow, error)
+	FindRecoveryRequestForCancellation(ctx context.Context, arg FindRecoveryRequestForCancellationParams) (FindRecoveryRequestForCancellationRow, error)
 	// GCExpiredRevokedJTIs deletes entries for JWTs that have expired — their JTIs
 	// no longer need revocation (the JWT itself is invalid). Run nightly as
 	// background cleanup, off the hot path.
 	GCExpiredRevokedJTIs(ctx context.Context) error
+	GetAcceptedRecoveryAlertPayload(ctx context.Context, arg GetAcceptedRecoveryAlertPayloadParams) ([]byte, error)
 	// Recovery persistence. Every user lookup is constrained by home region; missing
 	// account_security_state bindings intentionally return no row.
 	GetAccountSecurityState(ctx context.Context, arg GetAccountSecurityStateParams) (AccountSecurityState, error)
@@ -304,6 +306,7 @@ type Querier interface {
 	// Caller uses this to validate a submitted code against the hashes.
 	GetRecoveryCodesByUser(ctx context.Context, userID pgtype.UUID) ([]RecoveryCode, error)
 	GetRecoveryRequestForBrowser(ctx context.Context, arg GetRecoveryRequestForBrowserParams) (RecoveryRequest, error)
+	GetRecoveryRequestForCodeMail(ctx context.Context, arg GetRecoveryRequestForCodeMailParams) (RecoveryRequest, error)
 	// GetRegisteredClient retrieves a client by its registration_access_token_hash
 	// (RFC 7592 client configuration endpoint). Returns sql.ErrNoRows if no match.
 	GetRegisteredClient(ctx context.Context, registrationAccessTokenHash []byte) (RelyingParty, error)
@@ -490,6 +493,7 @@ type Querier interface {
 	// The partial index idx_sessions_user_client (migration 0005) makes this fast.
 	RevokeSessionsByUserClient(ctx context.Context, arg RevokeSessionsByUserClientParams) error
 	ScheduleSigningKey(ctx context.Context, arg ScheduleSigningKeyParams) error
+	SetRecoveryCancellationToken(ctx context.Context, arg SetRecoveryCancellationTokenParams) (int64, error)
 	// Marks a user as having completed account recovery setup (REQ-005).
 	// Called after the user enrolls their recovery credential(s).
 	SetRecoveryComplete(ctx context.Context, id pgtype.UUID) error

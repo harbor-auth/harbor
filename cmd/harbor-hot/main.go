@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -41,6 +42,8 @@ import (
 	"github.com/harbor-auth/harbor/internal/gen/openapi"
 	"github.com/harbor-auth/harbor/internal/httpserver"
 	"github.com/harbor-auth/harbor/internal/identity"
+	"github.com/harbor-auth/harbor/internal/mfa"
+	"github.com/harbor-auth/harbor/internal/mgmtapi"
 	"github.com/harbor-auth/harbor/internal/oidc"
 	"github.com/harbor-auth/harbor/internal/oidcapi"
 	"github.com/harbor-auth/harbor/internal/region"
@@ -287,6 +290,31 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 		return oidcapi.Config{}, hotGraph{}, err
 	}
 	q := gendb.New(pool)
+	var recoveryHandler http.Handler
+	if envBool("REGIONAL_RECOVERY_ENABLED") {
+		reg, err := region.Parse(envString("REGION", ""))
+		if err != nil {
+			return oidcapi.Config{}, hotGraph{}, fmt.Errorf("regional recovery requires REGION: %w", err)
+		}
+		lookupKey, err := hex.DecodeString(os.Getenv("SIGNUP_IDENTIFIER_KEY"))
+		if err != nil || len(lookupKey) != 32 {
+			return oidcapi.Config{}, hotGraph{}, errors.New("SIGNUP_IDENTIFIER_KEY must be a stable random 32-byte hex key")
+		}
+		cancelURL, err := validateRecoveryCancellationURL(os.Getenv("REGIONAL_RECOVERY_CANCEL_URL"))
+		if err != nil {
+			return oidcapi.Config{}, hotGraph{}, err
+		}
+		mfaService, err := mfa.NewService(mfa.ServiceConfig{Store: mfa.NewDBStore(q), Cipher: crypto.NewCipher(), Keys: clients.NewDBMFAKeyResolver(q, deps.userKeys)})
+		if err != nil {
+			return oidcapi.Config{}, hotGraph{}, fmt.Errorf("configure recovery MFA verifier: %w", err)
+		}
+		protocol, err := mgmtapi.NewRegionalRecoveryProtocol(pool, string(reg), lookupKey)
+		if err != nil {
+			return oidcapi.Config{}, hotGraph{}, err
+		}
+		protocol.WithRecoveryTOTPProofVerifier(mfaService).WithRecoveryCancellationURL(cancelURL)
+		recoveryHandler = mgmtapi.NewRecoveryOperationsHandler(protocol, string(reg), logger)
+	}
 	tokenIssuer, signingKeys, rotator, err := buildSigningStackWithProvider(ctx, pool, keyProvider, logger)
 	if err != nil {
 		return oidcapi.Config{}, hotGraph{}, err
@@ -322,7 +350,7 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 	if err != nil {
 		return oidcapi.Config{}, hotGraph{}, fmt.Errorf("harbor-hot: build OIDC service: %w", err)
 	}
-	return oidcapi.Config{UserInfoSource: deps.identifiers, Issuer: issuer, SigningAlgorithm: signingAlgorithm(), Service: svc, Keys: signingKeys, Rotator: rotator, AuditRecorder: deps.auditRecorder, RevokedJTIStore: revokedStore, RevocationFilter: filter, RevocationPublisher: redisRevocationPublisher{redisClient}, RevokedJTIChecker: revokedJTIChecker{revokedStore}, AccountTokens: accountVersions, BusinessClientID: envString("BUSINESS_CLIENT_ID", ""), BusinessReadiness: accountVersions, BusinessEligibility: accountVersions, LogoutVerifier: verifier, Grants: grants, Clients: registry, SessionRevoker: sessionStore}, hotGraph{
+	return oidcapi.Config{UserInfoSource: deps.identifiers, Issuer: issuer, SigningAlgorithm: signingAlgorithm(), Service: svc, Keys: signingKeys, Rotator: rotator, AuditRecorder: deps.auditRecorder, RevokedJTIStore: revokedStore, RevocationFilter: filter, RevocationPublisher: redisRevocationPublisher{redisClient}, RevokedJTIChecker: revokedJTIChecker{revokedStore}, AccountTokens: accountVersions, BusinessClientID: envString("BUSINESS_CLIENT_ID", ""), BusinessReadiness: accountVersions, BusinessEligibility: accountVersions, LogoutVerifier: verifier, Grants: grants, Clients: registry, SessionRevoker: sessionStore, RecoveryHandler: recoveryHandler}, hotGraph{
 		secretLoader:  deps.secretLoader,
 		auditRecorder: deps.auditRecorder,
 		grantStore:    deps.grantStore,
@@ -340,6 +368,14 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 			"secret_loader": fmt.Sprintf("%T", deps.secretLoader),
 		},
 	}, nil
+}
+
+func validateRecoveryCancellationURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "/recovery/cancel-confirmation" {
+		return "", errors.New("REGIONAL_RECOVERY_CANCEL_URL must be an absolute HTTPS recovery cancellation URL")
+	}
+	return u.String(), nil
 }
 
 func buildExternalKeyProvider(ctx context.Context, kmsConfig crypto.KMSConfig) (crypto.KeyProvider, error) {
@@ -396,6 +432,7 @@ func buildSigningStackWithProvider(ctx context.Context, pool *pgxpool.Pool, kp c
 // replace the insecure demo-user stub resolver (docs/DESIGN.md §9, audit
 // blocker 1.1). They are constructed once at startup from required storage.
 type bffDeps struct {
+	userKeys      crypto.KeyProvider
 	auditRecorder *identity.AuditRecorder
 	// identifiers shares enrollment's user-DEK provider, never the signing KEK.
 	identifiers *clients.DBIdentifierStore
@@ -428,6 +465,7 @@ func buildBFFDepsFromPool(pool *pgxpool.Pool, logger *slog.Logger) (bffDeps, err
 
 	q := gendb.New(pool)
 	return bffDeps{
+		userKeys:      keys,
 		identifiers:   clients.NewDBIdentifierStore(pool, keys, crypto.NewCipher()),
 		secretLoader:  clients.NewDBSecretLoader(q, keys, crypto.NewCipher()),
 		auditRecorder: identity.NewAuditRecorder(clients.NewDBComplianceUserLoader(q), q, keys, crypto.NewCipher(), logger),

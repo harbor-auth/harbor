@@ -50,14 +50,29 @@ WHERE r.region=sqlc.arg(region) AND r.browser_cookie_hash=sqlc.arg(browser_cooki
 ORDER BY r.started_at DESC LIMIT 1;
 
 -- name: AddRecoveryRequestContact :execrows
-INSERT INTO recovery_request_contacts(request_id,user_id,region,contact_id)
-SELECT r.id,r.user_id,r.region,c.id
+INSERT INTO recovery_request_contacts(request_id,user_id,region,contact_id,code_required)
+SELECT r.id,r.user_id,r.region,c.id,sqlc.arg(code_required)
 FROM recovery_requests r
 JOIN recovery_contacts c ON c.user_id=r.user_id AND c.region=r.region
 JOIN users u ON u.id=r.user_id AND u.region=r.region
 WHERE r.id=sqlc.arg(request_id) AND r.region=sqlc.arg(region)
  AND c.id=sqlc.arg(contact_id) AND c.active AND c.verified_at IS NOT NULL
  AND r.state='pending' AND r.expires_at>now();
+
+-- name: SetRecoveryCancellationToken :execrows
+UPDATE recovery_request_contacts rc SET cancellation_token_hash=sqlc.arg(token_hash)
+FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE rc.request_id=sqlc.arg(request_id) AND rc.contact_id=sqlc.arg(contact_id)
+ AND rc.user_id=r.user_id AND rc.region=r.region AND rc.region=sqlc.arg(region)
+ AND r.id=rc.request_id AND r.state='pending' AND r.expires_at>now()
+ AND rc.cancellation_token_hash IS NULL;
+
+-- name: FindRecoveryRequestForCancellation :one
+SELECT r.id, r.user_id FROM recovery_requests r
+JOIN recovery_request_contacts rc ON rc.request_id=r.id AND rc.user_id=r.user_id AND rc.region=r.region
+JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.region=sqlc.arg(region) AND rc.cancellation_token_hash=sqlc.arg(token_hash)
+ AND r.expires_at>now() AND r.state IN ('pending','verified');
 
 -- name: LockRecoveryAccount :one
 SELECT s.* FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
@@ -121,10 +136,20 @@ FROM users u WHERE d.id=sqlc.arg(id) AND d.region=sqlc.arg(region) AND d.user_id
    AND r.state IN ('pending','verified') AND r.expires_at>now()
  ));
 
--- name: MarkRecoveryMailAccepted :execrows
-UPDATE recovery_mail_deliveries d SET accepted_at=now()
-FROM users u WHERE d.id=$1 AND d.region=$2 AND d.user_id=u.id AND d.region=u.region
- AND d.accepted_at IS NULL;
+-- name: MarkRecoveryMailAccepted :one
+WITH accepted AS (
+ UPDATE recovery_mail_deliveries d SET accepted_at=now()
+ FROM users u WHERE d.id=sqlc.arg(id) AND d.region=sqlc.arg(region) AND d.user_id=u.id AND d.region=u.region
+  AND d.accepted_at IS NULL
+ RETURNING d.id,d.region,d.request_id,d.contact_id,d.message_kind
+), alert_accepted AS (
+ UPDATE recovery_request_contacts rc SET alert_accepted_at=now()
+ FROM accepted a JOIN recovery_requests r ON r.id=a.request_id AND r.region=a.region
+ WHERE a.message_kind='alert' AND rc.request_id=a.request_id AND rc.contact_id=a.contact_id
+  AND rc.user_id=r.user_id AND rc.region=r.region AND rc.alert_accepted_at IS NULL
+ RETURNING rc.request_id
+)
+SELECT count(*)::bigint FROM accepted;
 
 -- name: MarkRecoveryAlertAccepted :execrows
 UPDATE recovery_request_contacts rc SET alert_accepted_at=now()
@@ -143,7 +168,21 @@ WHERE r.region=sqlc.arg(region) AND r.state='pending' AND r.expires_at>now()
  AND r.policy_version=(SELECT s.policy_version FROM account_security_state s WHERE s.user_id=r.user_id AND s.region=r.region)
  AND NOT EXISTS (SELECT 1 FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region AND x.alert_accepted_at IS NULL)
  AND (SELECT max(x.alert_accepted_at) FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region) <= now()-interval '15 minutes'
- AND rc.code_verifier IS NULL;
+ AND rc.code_required AND rc.code_verifier IS NULL;
+
+-- name: GetRecoveryRequestForCodeMail :one
+SELECT r.* FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.id=sqlc.arg(id) AND r.region=sqlc.arg(region) AND r.state='pending' AND r.expires_at>now()
+ AND r.policy_version=(SELECT s.policy_version FROM account_security_state s WHERE s.user_id=r.user_id AND s.region=r.region);
+
+-- name: GetAcceptedRecoveryAlertPayload :one
+SELECT d.payload_encrypted FROM recovery_mail_deliveries d
+JOIN recovery_requests r ON r.id=d.request_id AND r.user_id=d.user_id AND r.region=d.region
+JOIN recovery_request_contacts rc ON rc.request_id=r.id AND rc.user_id=r.user_id AND rc.region=r.region AND rc.contact_id=d.contact_id
+JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE d.request_id=sqlc.arg(request_id) AND d.contact_id=sqlc.arg(contact_id) AND d.region=sqlc.arg(region)
+ AND d.message_kind='alert' AND d.accepted_at IS NOT NULL AND r.state='pending' AND r.expires_at>now()
+ORDER BY d.accepted_at DESC LIMIT 1;
 
 -- name: StoreRecoveryEmailCodeVerifier :execrows
 UPDATE recovery_request_contacts rc SET code_verifier=$4, code_expires_at=LEAST(now()+interval '10 minutes',r.expires_at)

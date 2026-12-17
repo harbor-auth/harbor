@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"html/template"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -59,6 +61,25 @@ type recoveryCancelRequest struct {
 	ConfirmationToken string `json:"confirmation_token"`
 }
 
+// NewRecoveryOperationsHandler exposes the browser recovery contract for the
+// hot OIDC server. It uses the same handlers and protocol instance as
+// harbor-mgmt so requests stay bound to the configured home region.
+func NewRecoveryOperationsHandler(protocol RecoveryProtocol, region string, logger *slog.Logger) http.Handler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{recoveryProtocol: protocol, signupRegion: region, logger: logger}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /recovery/start", s.PostRecoveryStart)
+	mux.HandleFunc("GET /recovery/status", s.GetRecoveryStatus)
+	mux.HandleFunc("GET /recovery/cancel-confirmation", s.GetRecoveryCancelConfirmation)
+	mux.HandleFunc("POST /recovery/cancel-confirmation", s.PostRecoveryCancelConfirmation)
+	mux.HandleFunc("POST /recovery/proof", s.PostRecoveryProof)
+	mux.HandleFunc("POST /recovery/replacement/begin", s.PostRecoveryReplacementBegin)
+	mux.HandleFunc("POST /recovery/replacement/finish", s.PostRecoveryReplacementFinish)
+	return mux
+}
+
 func (s *Server) PostRecoveryStart(w http.ResponseWriter, r *http.Request) {
 	noRecoveryCache(w)
 	if s.recoveryProtocol == nil {
@@ -80,7 +101,7 @@ func (s *Server) PostRecoveryStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := recoveryBrowserHash(secret)
-	if err := s.recoveryProtocol.Start(r.Context(), recoveryRegion(r), hash, strings.TrimSpace(req.Email), strings.TrimSpace(req.RecoveryEmail)); err != nil {
+	if err := s.recoveryProtocol.Start(r.Context(), s.recoveryRegion(r), hash, strings.TrimSpace(req.Email), strings.TrimSpace(req.RecoveryEmail)); err != nil {
 		s.logger.WarnContext(r.Context(), "mgmtapi: recovery start unavailable")
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery could not be started")
 		return
@@ -97,7 +118,7 @@ func (s *Server) GetRecoveryStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	status := RecoveryPublicStatus{State: "unavailable"}
 	if hash, ok := recoveryBrowserHashFromRequest(r); ok {
-		if got, err := s.recoveryProtocol.Status(r.Context(), recoveryRegion(r), hash); err == nil {
+		if got, err := s.recoveryProtocol.Status(r.Context(), s.recoveryRegion(r), hash); err == nil {
 			status = got
 		}
 	}
@@ -115,7 +136,14 @@ func (s *Server) PostRecoveryCancelConfirmation(w http.ResponseWriter, r *http.R
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRecoveryProtocolBody)
 	var req recoveryCancelRequest
-	if json.NewDecoder(r.Body).Decode(&req) != nil || req.ConfirmationToken == "" {
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+		if r.ParseForm() == nil {
+			req.ConfirmationToken = r.Form.Get("confirmation_token")
+		}
+	} else if json.NewDecoder(r.Body).Decode(&req) != nil {
+		req.ConfirmationToken = ""
+	}
+	if req.ConfirmationToken == "" {
 		s.writeError(w, http.StatusBadRequest, "invalid_request", "confirmation token is required")
 		return
 	}
@@ -123,11 +151,29 @@ func (s *Server) PostRecoveryCancelConfirmation(w http.ResponseWriter, r *http.R
 		s.writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 		return
 	}
-	if err := s.recoveryProtocol.ConfirmCancellation(r.Context(), recoveryRegion(r), req.ConfirmationToken); err != nil {
+	if err := s.recoveryProtocol.ConfirmCancellation(r.Context(), s.recoveryRegion(r), req.ConfirmationToken); err != nil {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery could not be canceled")
 		return
 	}
 	s.writeJSON(w, http.StatusAccepted, map[string]string{"status": "processed"})
+}
+
+func (s *Server) GetRecoveryCancelConfirmation(w http.ResponseWriter, r *http.Request) {
+	noRecoveryCache(w)
+	if s.recoveryProtocol == nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery service not configured")
+		return
+	}
+	token := r.URL.Query().Get("token")
+	if token == "" || len(token) > 128 {
+		s.writeError(w, http.StatusBadRequest, "invalid_request", "confirmation token is required")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	const page = `<!doctype html><html><head><meta charset="utf-8"><title>Cancel Harbor recovery</title></head><body><main><h1>Cancel this recovery request?</h1><p>Confirming will stop this request. Opening this page has not changed your account.</p><form method="post" action="/recovery/cancel-confirmation"><input type="hidden" name="confirmation_token" value="{{.}}"><button type="submit">Cancel recovery</button></form></main></body></html>`
+	if err := template.Must(template.New("recovery-cancel").Parse(page)).Execute(w, token); err != nil {
+		return
+	}
 }
 
 func (s *Server) PostRecoveryProof(w http.ResponseWriter, r *http.Request) {
@@ -154,7 +200,7 @@ func (s *Server) PostRecoveryProof(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 		return
 	}
-	if err := s.recoveryProtocol.VerifyProofs(r.Context(), recoveryRegion(r), hash, proof); err != nil {
+	if err := s.recoveryProtocol.VerifyProofs(r.Context(), s.recoveryRegion(r), hash, proof); err != nil {
 		s.writeError(w, http.StatusUnauthorized, "recovery_failed", "recovery could not be completed")
 		return
 	}
@@ -175,7 +221,7 @@ func (s *Server) PostRecoveryReplacementBegin(w http.ResponseWriter, r *http.Req
 		s.writeError(w, http.StatusUnauthorized, "recovery_failed", "recovery request is unavailable")
 		return
 	}
-	options, err := s.recoveryProtocol.BeginReplacement(r.Context(), recoveryRegion(r), hash)
+	options, err := s.recoveryProtocol.BeginReplacement(r.Context(), s.recoveryRegion(r), hash)
 	if err != nil || !json.Valid(options) {
 		s.writeError(w, http.StatusUnauthorized, "recovery_failed", "recovery request is unavailable")
 		return
@@ -204,7 +250,7 @@ func (s *Server) PostRecoveryReplacementFinish(w http.ResponseWriter, r *http.Re
 		s.writeError(w, http.StatusBadRequest, "invalid_request", "invalid registration response")
 		return
 	}
-	if err := s.recoveryProtocol.FinishReplacement(r.Context(), recoveryRegion(r), hash, body); err != nil {
+	if err := s.recoveryProtocol.FinishReplacement(r.Context(), s.recoveryRegion(r), hash, body); err != nil {
 		s.writeError(w, http.StatusUnauthorized, "recovery_failed", "recovery request is unavailable")
 		return
 	}

@@ -234,15 +234,17 @@ type RecoveryRequest struct {
 }
 
 type RecoveryRequestContact struct {
-	RequestID       pgtype.UUID        `json:"request_id"`
-	UserID          pgtype.UUID        `json:"user_id"`
-	Region          string             `json:"region"`
-	ContactID       pgtype.UUID        `json:"contact_id"`
-	AlertAcceptedAt pgtype.Timestamptz `json:"alert_accepted_at"`
-	CodeVerifier    []byte             `json:"code_verifier"`
-	CodeExpiresAt   pgtype.Timestamptz `json:"code_expires_at"`
-	CodeConsumedAt  pgtype.Timestamptz `json:"code_consumed_at"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	RequestID             pgtype.UUID        `json:"request_id"`
+	UserID                pgtype.UUID        `json:"user_id"`
+	Region                string             `json:"region"`
+	ContactID             pgtype.UUID        `json:"contact_id"`
+	AlertAcceptedAt       pgtype.Timestamptz `json:"alert_accepted_at"`
+	CodeVerifier          []byte             `json:"code_verifier"`
+	CodeExpiresAt         pgtype.Timestamptz `json:"code_expires_at"`
+	CodeConsumedAt        pgtype.Timestamptz `json:"code_consumed_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	CancellationTokenHash []byte             `json:"cancellation_token_hash"`
+	CodeRequired          bool               `json:"code_required"`
 }
 
 type RecoveryTotpStep struct {

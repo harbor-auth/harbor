@@ -4,7 +4,44 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/harbor-auth/harbor/internal/recoverymail"
 )
+
+type capturedRecoveryMail struct {
+	to, subject, body string
+	called            bool
+}
+
+func (c *capturedRecoveryMail) SendMessage(_ context.Context, to, subject, body string) error {
+	c.called = true
+	c.to, c.subject, c.body = to, subject, body
+	return nil
+}
+
+func TestEncryptedRecoveryMailDispatcherUsesRegionalPayload(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	payload, err := recoverymail.Encrypt(key, "EU", recoverymail.Payload{
+		To: "owner@example.test", Subject: "Harbor recovery alert", Body: "Request pending.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture := &capturedRecoveryMail{}
+	dispatcher, err := NewEncryptedRecoveryMailDispatcher(key, capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.DispatchRecoveryMail(context.Background(), "EU", payload); err != nil {
+		t.Fatal(err)
+	}
+	if !capture.called || capture.to != "owner@example.test" || capture.subject != "Harbor recovery alert" || capture.body != "Request pending." {
+		t.Fatalf("unexpected captured mail: %+v", capture)
+	}
+	if err := dispatcher.DispatchRecoveryMail(context.Background(), "US", payload); err == nil {
+		t.Fatal("cross-region payload was accepted")
+	}
+}
 
 type recoveryMailFake struct {
 	jobs                            []RecoveryMail

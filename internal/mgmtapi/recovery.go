@@ -257,6 +257,13 @@ func newRecoveryRequestID() (string, error) {
 // against the same regional front door, enforcing region isolation without the
 // recovery layer needing to parse hosts itself (docs/DESIGN.md §5). An empty
 // Host yields an empty pin, which still requires begin and complete to match.
+func (s *Server) recoveryRegion(r *http.Request) string {
+	if s.signupRegion != "" {
+		return s.signupRegion
+	}
+	return recoveryRegion(r)
+}
+
 func recoveryRegion(r *http.Request) string {
 	return r.Host
 }
@@ -447,7 +454,7 @@ func (s *Server) PostRecoveryBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.recoveryCeremonies.Save(r.Context(), requestID, req.UserID, recoveryRegion(r)); err != nil {
+	if err := s.recoveryCeremonies.Save(r.Context(), requestID, req.UserID, s.recoveryRegion(r)); err != nil {
 		s.logger.ErrorContext(r.Context(), "mgmtapi: recovery ceremony save failed", "error", err)
 		s.writeError(w, http.StatusInternalServerError, "server_error", "failed to start recovery")
 		return
@@ -456,7 +463,7 @@ func (s *Server) PostRecoveryBegin(w http.ResponseWriter, r *http.Request) {
 	// Record the ceremony start on the account's audit trail. Best-effort and
 	// keyed by the claimed user id; a non-existent account simply produces no
 	// durable event in the adapter (no existence is leaked to the caller).
-	s.logRecoveryEvent(r.Context(), req.UserID, recoveryRegion(r), auditRecoveryBegin)
+	s.logRecoveryEvent(r.Context(), req.UserID, s.recoveryRegion(r), auditRecoveryBegin)
 
 	s.writeJSON(w, http.StatusOK, recoveryBeginResponse{
 		RecoveryRequestID: requestID,
@@ -526,7 +533,7 @@ func (s *Server) PostRecoveryComplete(w http.ResponseWriter, r *http.Request) {
 	// Count every genuine completion attempt as an aggregate, region-only metric.
 	// The region is the request's (middleware-validated, bounded) regional host —
 	// never a per-user dimension (docs/DESIGN.md §6.5).
-	recordRecoveryAttempt(region.Region(recoveryRegion(r)))
+	recordRecoveryAttempt(region.Region(s.recoveryRegion(r)))
 
 	userID, pinnedRegion, err := s.recoveryCeremonies.Lookup(r.Context(), req.RecoveryRequestID)
 	if err != nil {
@@ -538,7 +545,7 @@ func (s *Server) PostRecoveryComplete(w http.ResponseWriter, r *http.Request) {
 	// Region isolation: the ceremony must be completed against the same regional
 	// front door it was started on. A mismatch is a uniform failure so it does
 	// not disclose that the ceremony (and thus the account) exists elsewhere.
-	if subtle.ConstantTimeCompare([]byte(pinnedRegion), []byte(recoveryRegion(r))) != 1 {
+	if subtle.ConstantTimeCompare([]byte(pinnedRegion), []byte(s.recoveryRegion(r))) != 1 {
 		s.logRecoveryEvent(r.Context(), userID, pinnedRegion, auditRecoveryFailed)
 		s.writeRecoveryFailed(w)
 		return
@@ -793,7 +800,7 @@ func (s *Server) PostRecoveryAcknowledge(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	s.logRecoveryEvent(r.Context(), userID, recoveryRegion(r), auditRecoverySucceeded)
+	s.logRecoveryEvent(r.Context(), userID, s.recoveryRegion(r), auditRecoverySucceeded)
 	s.writeJSON(w, http.StatusOK, recoveryAcknowledgeResponse{Status: "complete"})
 }
 

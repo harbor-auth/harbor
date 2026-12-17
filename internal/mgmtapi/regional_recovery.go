@@ -6,7 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -17,6 +17,7 @@ import (
 
 	db "github.com/harbor-auth/harbor/internal/gen/db"
 	"github.com/harbor-auth/harbor/internal/identity"
+	"github.com/harbor-auth/harbor/internal/recoverymail"
 	"github.com/harbor-auth/harbor/internal/signup"
 )
 
@@ -30,6 +31,7 @@ type RegionalRecoveryProtocol struct {
 	region     string
 	lookupKey  []byte
 	totpProofs RecoveryTOTPProofVerifier
+	cancelURL  string
 }
 
 // RecoveryTOTPProofVerifier validates an enrolled recovery TOTP without
@@ -51,10 +53,15 @@ func (p *RegionalRecoveryProtocol) WithRecoveryTOTPProofVerifier(verifier Recove
 	return p
 }
 
+func (p *RegionalRecoveryProtocol) WithRecoveryCancellationURL(cancelURL string) *RegionalRecoveryProtocol {
+	p.cancelURL = strings.TrimSpace(cancelURL)
+	return p
+}
+
 var _ RecoveryProtocol = (*RegionalRecoveryProtocol)(nil)
 
 func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHash, accountEmail, recoveryEmail string) error {
-	if region != p.region || browserHash == "" {
+	if region != p.region || browserHash == "" || p.cancelURL == "" {
 		return errRecoveryOperationUnavailable
 	}
 	accountEmail, err := signup.NormalizeEmail(accountEmail)
@@ -118,6 +125,15 @@ func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHas
 	if len(selected) == 0 {
 		return nil
 	}
+	alertContacts := make([]db.RecoveryContact, 0, len(contacts))
+	for _, contact := range contacts {
+		if hmac.Equal(contact.AddressHash, accountHash) || hmac.Equal(contact.AddressHash, selectedHash) {
+			alertContacts = append(alertContacts, contact)
+		}
+	}
+	if len(alertContacts) != len(contacts) {
+		return nil
+	}
 	requestID := uuid.New()
 	var expires pgtype.Timestamptz
 	if err := expires.Scan(time.Now().UTC().Add(recoveryRequestTTL)); err != nil {
@@ -133,14 +149,55 @@ func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHas
 	if err != nil {
 		return err
 	}
-	for _, contact := range selected {
+	for _, contact := range alertContacts {
+		codeRequired := state.RecoveryPolicy == "business_two_email" || hmac.Equal(contact.AddressHash, selectedHash)
 		rows, err := q.AddRecoveryRequestContact(ctx, db.AddRecoveryRequestContactParams{
-			RequestID: pgtype.UUID{Bytes: requestID, Valid: true}, ContactID: contact.ID, Region: region,
+			CodeRequired: codeRequired, RequestID: pgtype.UUID{Bytes: requestID, Valid: true}, ContactID: contact.ID, Region: region,
 		})
 		if err != nil {
 			return err
 		}
 		if rows != 1 {
+			return errRecoveryOperationUnavailable
+		}
+		address := accountEmail
+		if !hmac.Equal(contact.AddressHash, accountHash) {
+			address = selectedEmail
+		}
+		token, err := recoverymail.GenerateToken()
+		if err != nil {
+			return err
+		}
+		rows, err = q.SetRecoveryCancellationToken(ctx, db.SetRecoveryCancellationTokenParams{
+			TokenHash: recoverymail.TokenHash(token), RequestID: pgtype.UUID{Bytes: requestID, Valid: true},
+			ContactID: contact.ID, Region: region,
+		})
+		if err != nil || rows != 1 {
+			return errRecoveryOperationUnavailable
+		}
+		cancelLink, err := recoveryCancellationLink(p.cancelURL, token)
+		if err != nil {
+			return err
+		}
+		payload, err := recoverymail.Encrypt(p.lookupKey, region, recoverymail.Payload{
+			To: address, Subject: "Harbor account recovery request",
+			Body: "A request to replace a passkey on your Harbor account has started. If this was not you, cancel it before a replacement passkey is registered:\n\n" + cancelLink + "\n\nThis link only cancels this recovery request.",
+		})
+		if err != nil {
+			return err
+		}
+		mailID := uuid.New()
+		mailRows, err := q.QueueRecoveryMail(ctx, db.QueueRecoveryMailParams{
+			ID: pgtype.UUID{Bytes: mailID, Valid: true}, RequestID: pgtype.UUID{Bytes: requestID, Valid: true},
+			ContactID: contact.ID, MessageKind: "alert", IdempotencyKey: uuid.NewString(), Region: region,
+		})
+		if err != nil || mailRows != 1 {
+			return errRecoveryOperationUnavailable
+		}
+		mailRows, err = q.SetRecoveryMailPayload(ctx, db.SetRecoveryMailPayloadParams{
+			PayloadEncrypted: payload, ID: pgtype.UUID{Bytes: mailID, Valid: true}, Region: region,
+		})
+		if err != nil || mailRows != 1 {
 			return errRecoveryOperationUnavailable
 		}
 	}
@@ -169,8 +226,43 @@ func (p *RegionalRecoveryProtocol) Status(ctx context.Context, region, browserHa
 	return status, nil
 }
 
-func (p *RegionalRecoveryProtocol) ConfirmCancellation(context.Context, string, string) error {
-	return errRecoveryOperationUnavailable
+func (p *RegionalRecoveryProtocol) ConfirmCancellation(ctx context.Context, region, token string) error {
+	if region != p.region || token == "" {
+		return errRecoveryOperationUnavailable
+	}
+	q := db.New(p.pool)
+	requestRef, err := q.FindRecoveryRequestForCancellation(ctx, db.FindRecoveryRequestForCancellationParams{
+		Region: region, TokenHash: recoverymail.TokenHash(token),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errRecoveryOperationUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q = db.New(tx)
+	if _, err := q.LockRecoveryAccount(ctx, db.LockRecoveryAccountParams{UserID: requestRef.UserID, Region: region}); err != nil {
+		return errRecoveryOperationUnavailable
+	}
+	request, err := q.LockRecoveryRequest(ctx, db.LockRecoveryRequestParams{ID: requestRef.ID, Region: region})
+	if err != nil || (request.State != "pending" && request.State != "verified") || !request.ExpiresAt.Valid || !request.ExpiresAt.Time.After(time.Now()) {
+		return errRecoveryOperationUnavailable
+	}
+	rows, err := q.CancelRecoveryRequest(ctx, db.CancelRecoveryRequestParams{ID: request.ID, Region: region})
+	if err != nil || rows != 1 {
+		return errRecoveryOperationUnavailable
+	}
+	if err := q.RecordRecoveryAuditEvent(ctx, db.RecordRecoveryAuditEventParams{
+		ID: pgtype.UUID{Bytes: uuid.New(), Valid: true}, RequestID: request.ID, Region: region, EventType: "canceled",
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (p *RegionalRecoveryProtocol) VerifyProofs(ctx context.Context, region, browserHash string, submission RecoveryProofSubmission) error {
@@ -320,6 +412,17 @@ func (p *RegionalRecoveryProtocol) identifierHash(region, email string) []byte {
 	return h.Sum(nil)
 }
 
+func recoveryCancellationLink(base, token string) (string, error) {
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return "", errors.New("mgmtapi: recovery cancellation URL must be absolute HTTPS")
+	}
+	query := u.Query()
+	query.Set("token", token)
+	u.RawQuery = query.Encode()
+	return u.String(), nil
+}
+
 func (p *RegionalRecoveryProtocol) budgetHash(region string, userID pgtype.UUID) []byte {
 	h := hmac.New(sha256.New, p.lookupKey)
 	_, _ = h.Write([]byte("harbor-recovery-budget-v1\x00" + region + "\x00" + uuid.UUID(userID.Bytes).String()))
@@ -369,10 +472,7 @@ func (p *RegionalRecoveryProtocol) consumeEmailProof(ctx context.Context, q *db.
 }
 
 func (p *RegionalRecoveryProtocol) emailCodeVerifier(request db.RecoveryRequest, contactID pgtype.UUID, code string) []byte {
-	h := hmac.New(sha256.New, p.lookupKey)
-	_, _ = fmt.Fprintf(h, "harbor-recovery-email-code-v1\x00%s\x00%s\x00%s\x00%d\x00%s",
-		request.Region, uuid.UUID(request.ID.Bytes), uuid.UUID(contactID.Bytes), request.PolicyVersion, code)
-	return h.Sum(nil)
+	return recoverymail.CodeVerifier(p.lookupKey, request.Region, uuid.UUID(request.ID.Bytes).String(), uuid.UUID(contactID.Bytes).String(), request.PolicyVersion, code)
 }
 
 func consumeRecoveryCodeProof(ctx context.Context, q *db.Queries, userID pgtype.UUID, submitted string) error {
