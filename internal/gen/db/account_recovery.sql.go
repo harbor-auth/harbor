@@ -188,24 +188,26 @@ func (q *Queries) ConsumeRecoveryEmailCode(ctx context.Context, arg ConsumeRecov
 
 const consumeRecoveryTOTPTimeStep = `-- name: ConsumeRecoveryTOTPTimeStep :execrows
 INSERT INTO recovery_totp_steps(user_id,region,factor_id,time_step)
-SELECT u.id,u.region,$1,$2 FROM users u
-WHERE u.id=$3 AND u.region=$4
+SELECT u.id,u.region,f.id,$1
+FROM users u JOIN mfa_factors f ON f.user_id=u.id AND f.region=u.region
+WHERE u.id=$2 AND u.region=$3
+ AND f.id=$4 AND f.type='totp'
 ON CONFLICT DO NOTHING
 `
 
 type ConsumeRecoveryTOTPTimeStepParams struct {
-	FactorID pgtype.UUID `json:"factor_id"`
 	TimeStep int64       `json:"time_step"`
 	UserID   pgtype.UUID `json:"user_id"`
 	Region   string      `json:"region"`
+	FactorID pgtype.UUID `json:"factor_id"`
 }
 
 func (q *Queries) ConsumeRecoveryTOTPTimeStep(ctx context.Context, arg ConsumeRecoveryTOTPTimeStepParams) (int64, error) {
 	result, err := q.db.Exec(ctx, consumeRecoveryTOTPTimeStep,
-		arg.FactorID,
 		arg.TimeStep,
 		arg.UserID,
 		arg.Region,
+		arg.FactorID,
 	)
 	if err != nil {
 		return 0, err
@@ -323,6 +325,31 @@ type EnsureAccountSecurityStateParams struct {
 func (q *Queries) EnsureAccountSecurityState(ctx context.Context, arg EnsureAccountSecurityStateParams) error {
 	_, err := q.db.Exec(ctx, ensureAccountSecurityState, arg.UserID, arg.Region)
 	return err
+}
+
+const findRecoveryRequestForBrowser = `-- name: FindRecoveryRequestForBrowser :one
+SELECT r.id, r.user_id FROM recovery_requests r
+JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.region=$1 AND r.browser_cookie_hash=$2
+ AND r.expires_at>now() AND r.state IN ('pending','verified')
+ORDER BY r.started_at DESC LIMIT 1
+`
+
+type FindRecoveryRequestForBrowserParams struct {
+	Region            string `json:"region"`
+	BrowserCookieHash []byte `json:"browser_cookie_hash"`
+}
+
+type FindRecoveryRequestForBrowserRow struct {
+	ID     pgtype.UUID `json:"id"`
+	UserID pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) FindRecoveryRequestForBrowser(ctx context.Context, arg FindRecoveryRequestForBrowserParams) (FindRecoveryRequestForBrowserRow, error) {
+	row := q.db.QueryRow(ctx, findRecoveryRequestForBrowser, arg.Region, arg.BrowserCookieHash)
+	var i FindRecoveryRequestForBrowserRow
+	err := row.Scan(&i.ID, &i.UserID)
+	return i, err
 }
 
 const getAccountSecurityState = `-- name: GetAccountSecurityState :one

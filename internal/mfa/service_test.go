@@ -294,8 +294,39 @@ func TestActivate_NotEnrolled(t *testing.T) {
 func TestVerify_ValidCode(t *testing.T) {
 	svc, _ := newTestService(t, nil)
 	res := enrollAndActivate(t, svc)
-	if err := svc.Verify(context.Background(), testUserID, codeAt(t, res.Secret, testNow)); err != nil {
+	if err := svc.Verify(context.Background(), testUserID, codeAt(t, res.Secret, testNow.Add(30*time.Second))); err != nil {
 		t.Fatalf("Verify: %v", err)
+	}
+}
+
+func TestVerify_RejectsActivationTimeStepReplay(t *testing.T) {
+	svc, _ := newTestService(t, nil)
+	res, err := svc.Enroll(context.Background(), testUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := codeAt(t, res.Secret, testNow)
+	if err := svc.Activate(context.Background(), testUserID, code); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Verify(context.Background(), testUserID, code); !errors.Is(err, ErrInvalidCode) {
+		t.Fatalf("replayed activation code err=%v, want ErrInvalidCode", err)
+	}
+}
+
+func TestVerifyRecoveryTOTP_ReturnsStepWithoutConsuming(t *testing.T) {
+	svc, _ := newTestService(t, nil)
+	res := enrollAndActivate(t, svc)
+	code := codeAt(t, res.Secret, testNow.Add(30*time.Second))
+	factorID, step, err := svc.VerifyRecoveryTOTP(context.Background(), testUserID, code)
+	if err != nil {
+		t.Fatalf("VerifyRecoveryTOTP: %v", err)
+	}
+	if factorID == "" || step != testNow.Add(30*time.Second).Unix()/totpPeriod {
+		t.Fatalf("factor=%q step=%d", factorID, step)
+	}
+	if err := svc.Verify(context.Background(), testUserID, code); err != nil {
+		t.Fatalf("non-consuming proof validation consumed the time step: %v", err)
 	}
 }
 
@@ -481,7 +512,7 @@ func TestEnrollActivateVerify_FullFlow(t *testing.T) {
 	if err := svc.Activate(ctx, testUserID, codeAt(t, res.Secret, testNow)); err != nil {
 		t.Fatalf("Activate: %v", err)
 	}
-	if err := svc.Verify(ctx, testUserID, codeAt(t, res.Secret, testNow)); err != nil {
+	if err := svc.Verify(ctx, testUserID, codeAt(t, res.Secret, testNow.Add(30*time.Second))); err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
 	if err := svc.VerifyRecoveryCode(ctx, testUserID, res.RecoveryCodes[0]); err != nil {

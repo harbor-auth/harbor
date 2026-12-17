@@ -42,6 +42,13 @@ WHERE r.region=sqlc.arg(region) AND r.browser_cookie_hash=sqlc.arg(browser_cooki
  AND r.expires_at>now() AND r.state IN ('pending','verified')
 ORDER BY r.started_at DESC LIMIT 1;
 
+-- name: FindRecoveryRequestForBrowser :one
+SELECT r.id, r.user_id FROM recovery_requests r
+JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.region=sqlc.arg(region) AND r.browser_cookie_hash=sqlc.arg(browser_cookie_hash)
+ AND r.expires_at>now() AND r.state IN ('pending','verified')
+ORDER BY r.started_at DESC LIMIT 1;
+
 -- name: AddRecoveryRequestContact :execrows
 INSERT INTO recovery_request_contacts(request_id,user_id,region,contact_id)
 SELECT r.id,r.user_id,r.region,c.id
@@ -181,8 +188,10 @@ RETURNING attempts;
 
 -- name: ConsumeRecoveryTOTPTimeStep :execrows
 INSERT INTO recovery_totp_steps(user_id,region,factor_id,time_step)
-SELECT u.id,u.region,sqlc.arg(factor_id),sqlc.arg(time_step) FROM users u
+SELECT u.id,u.region,f.id,sqlc.arg(time_step)
+FROM users u JOIN mfa_factors f ON f.user_id=u.id AND f.region=u.region
 WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region)
+ AND f.id=sqlc.arg(factor_id) AND f.type='totp'
 ON CONFLICT DO NOTHING;
 
 -- name: BindAccountToken :execrows

@@ -227,6 +227,7 @@ type Querier interface {
 	// the id_token_hint's sub claim without exposing internal user IDs to RPs.
 	FindGrantByPPID(ctx context.Context, arg FindGrantByPPIDParams) (Grant, error)
 	FindGrantByUserClient(ctx context.Context, arg FindGrantByUserClientParams) (Grant, error)
+	FindRecoveryRequestForBrowser(ctx context.Context, arg FindRecoveryRequestForBrowserParams) (FindRecoveryRequestForBrowserRow, error)
 	// GCExpiredRevokedJTIs deletes entries for JWTs that have expired — their JTIs
 	// no longer need revocation (the JWT itself is invalid). Run nightly as
 	// background cleanup, off the hot path.

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	db "github.com/harbor-auth/harbor/internal/gen/db"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -124,9 +125,70 @@ func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
 	if public.State != "pending" {
 		t.Fatalf("status state=%q, want pending", public.State)
 	}
+	if _, err := pool.Exec(ctx, `UPDATE recovery_request_contacts SET alert_accepted_at=now()-interval '16 minutes'
+		WHERE region='EU' AND contact_id=$1`, contactID); err != nil {
+		t.Fatal(err)
+	}
+	var requestID pgtype.UUID
+	if err := pool.QueryRow(ctx, `SELECT id FROM recovery_requests WHERE user_id=$1 AND region='EU' AND state='pending'`,
+		pgtype.UUID{Bytes: userID, Valid: true}).Scan(&requestID); err != nil {
+		t.Fatal(err)
+	}
+	request, err := db.New(pool).GetRecoveryRequestForBrowser(ctx, db.GetRecoveryRequestForBrowserParams{
+		ID: requestID, Region: "EU", BrowserCookieHash: []byte(recoveryBrowserHash(browserCookie.Value)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofCode := "839274"
+	verifier := protocol.emailCodeVerifier(request, pgtype.UUID{Bytes: contactID, Valid: true}, proofCode)
+	if _, err := db.New(pool).StoreRecoveryEmailCodeVerifier(ctx, db.StoreRecoveryEmailCodeVerifierParams{
+		RequestID: requestID, ContactID: pgtype.UUID{Bytes: contactID, Valid: true}, Region: "EU", CodeVerifier: verifier,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	proofBody, err := json.Marshal(RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: proofCode}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongBody, err := json.Marshal(RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: "000000"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongRequest := recoveryMutationRequest(http.MethodPost, "/recovery/proof", string(wrongBody))
+	wrongRequest.Host = "EU"
+	wrongRequest.Header.Set("Origin", "https://EU")
+	wrongRequest.AddCookie(browserCookie)
+	wrongRec := httptest.NewRecorder()
+	server.PostRecoveryProof(wrongRec, wrongRequest)
+	if wrongRec.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid proof returned %d: %s", wrongRec.Code, wrongRec.Body.String())
+	}
+	var consumedAt pgtype.Timestamptz
+	if err := pool.QueryRow(ctx, `SELECT code_consumed_at FROM recovery_request_contacts
+		WHERE request_id=$1 AND contact_id=$2`, requestID, contactID).Scan(&consumedAt); err != nil || consumedAt.Valid {
+		t.Fatalf("invalid proof consumed the email code: valid=%v err=%v", consumedAt.Valid, err)
+	}
+	proofRequest := recoveryMutationRequest(http.MethodPost, "/recovery/proof", string(proofBody))
+	proofRequest.Host = "EU"
+	proofRequest.Header.Set("Origin", "https://EU")
+	proofRequest.AddCookie(browserCookie)
+	proofRec := httptest.NewRecorder()
+	server.PostRecoveryProof(proofRec, proofRequest)
+	if proofRec.Code != http.StatusOK {
+		t.Fatalf("proof returned %d: %s", proofRec.Code, proofRec.Body.String())
+	}
+	status = httptest.NewRequest(http.MethodGet, "/recovery/status", nil)
+	status.Host = "EU"
+	status.AddCookie(browserCookie)
+	statusRec = httptest.NewRecorder()
+	server.GetRecoveryStatus(statusRec, status)
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &public); err != nil || public.State != "verified" {
+		t.Fatalf("verified status=%s, err=%v", statusRec.Body.String(), err)
+	}
 
 	var requestCount int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM recovery_requests WHERE user_id=$1 AND region='EU' AND state='pending'`, pgtype.UUID{Bytes: userID, Valid: true}).Scan(&requestCount); err != nil || requestCount != 1 {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM recovery_requests WHERE user_id=$1 AND region='EU' AND state='verified'`, pgtype.UUID{Bytes: userID, Valid: true}).Scan(&requestCount); err != nil || requestCount != 1 {
 		t.Fatalf("persisted requests=%d, err=%v", requestCount, err)
 	}
 }
