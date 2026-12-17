@@ -4,7 +4,7 @@ status: draft
 design_refs: [§3.5, §4, §7.2, §11.1, §11.5, §11.7, §11.6]
 targets: [db/migrations/, internal/identity/, internal/webauthn/, internal/mgmtapi/, internal/mfa/, internal/signup/, internal/bff/, internal/oidc/, internal/oidcapi/, web/templates/, api/openapi/]
 promoted_to: null
-openspec: changes/user-account-recovery
+openspec: changes/passkey-recovery-and-owner-protection-er0w0q87
 created: 2026-07-22
 ---
 
@@ -282,4 +282,4 @@ and session rejection. With recovery paused, protect existing test owners
 using their original keys before enabling recovery. These are rollout
 checks separate from implementation acceptance.
 
-[OpenSpec recovery contract](../../openspec/changes/user-account-recovery/specs/core/spec.md)
+[OpenSpec recovery contract](../../openspec/changes/passkey-recovery-and-owner-protection-er0w0q87/specs/core/spec.md)

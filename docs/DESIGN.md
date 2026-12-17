@@ -67,3 +67,18 @@ Per the **small-files principle (§1.10)**, the design is split into focused fil
 - **[README.md](README.md)** — the feature/plan index (as-built capabilities and future work).
 
 > **Cross-reference note:** the `§`-numbering scheme is preserved across all files so existing doc cross-references (e.g. `design_refs: [§3.2]` in feature frontmatter) continue to resolve via this table.
+
+## Account recovery and owner protection
+
+The scoped recovery contract is documented in
+[`docs/plans/user-account-recovery.md`](plans/user-account-recovery.md) and
+[`openspec/changes/passkey-recovery-and-owner-protection-er0w0q87/`](../openspec/changes/passkey-recovery-and-owner-protection-er0w0q87/).
+Recovery remains gated until Core and the business client support the same
+contract and the coordinated cutover is rehearsed. Personal users may use a
+delayed single-email path or opt into recovery with two different enrolled
+proof types. Business protection follows the whole identity: owners may
+explicitly choose delayed recovery requiring two distinct verified inboxes,
+and one inbox alone never restores a business identity. Saved account codes
+are optional where another usable policy exists. Working passkeys continue
+to sign in normally; full recovery registers one replacement and invalidates
+stale Harbor sessions.
