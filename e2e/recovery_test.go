@@ -112,73 +112,6 @@ func generateRecoveryCodes(t *testing.T, client *http.Client) []string {
 	return body.Codes
 }
 
-// beginRecovery calls POST /recovery/begin for the claimed userID and returns
-// the opaque recovery_request_id. The caller is deliberately UNauthenticated —
-// they have lost their passkey — so no user-id header is sent.
-func beginRecovery(t *testing.T, client *http.Client, userID string) string {
-	t.Helper()
-	body, err := json.Marshal(map[string]string{"user_id": userID, "method": "code"})
-	if err != nil {
-		t.Fatalf("marshal /recovery/begin body: %v", err)
-	}
-	resp, err := client.Post(mgmtBaseURL()+recoveryBeginPath, "application/json", strings.NewReader(string(body)))
-	if err != nil {
-		t.Skipf("POST /recovery/begin unreachable: %v — skipping", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read /recovery/begin response: %v", err)
-	}
-	if resp.StatusCode == http.StatusServiceUnavailable {
-		unavailable(t, "POST /recovery/begin = 503 (recovery not wired)")
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /recovery/begin = %d, want 200\n%s", resp.StatusCode, raw)
-	}
-	var begin struct {
-		RecoveryRequestID string `json:"recovery_request_id"`
-		ExpiresIn         int    `json:"expires_in"`
-	}
-	if err := json.Unmarshal(raw, &begin); err != nil {
-		t.Fatalf("decode /recovery/begin response: %v\n%s", err, raw)
-	}
-	if begin.RecoveryRequestID == "" {
-		t.Fatalf("POST /recovery/begin returned no recovery_request_id\n%s", raw)
-	}
-	return begin.RecoveryRequestID
-}
-
-// completeRecovery calls POST /recovery/complete with the ceremony id and a
-// code, returning the raw response so the caller can assert on status and the
-// scoped-session cookie. The scoped cookie (when set) also lands in client.Jar.
-func completeRecovery(t *testing.T, client *http.Client, requestID, code string) *http.Response {
-	t.Helper()
-	body, err := json.Marshal(map[string]string{"recovery_request_id": requestID, "code": code})
-	if err != nil {
-		t.Fatalf("marshal /recovery/complete body: %v", err)
-	}
-	resp, err := client.Post(mgmtBaseURL()+recoveryCompletePath, "application/json", strings.NewReader(string(body)))
-	if err != nil {
-		t.Skipf("POST /recovery/complete unreachable: %v — skipping", err)
-	}
-	if resp.StatusCode == http.StatusServiceUnavailable {
-		_ = resp.Body.Close()
-		unavailable(t, "POST /recovery/complete = 503 (recovery not wired)")
-	}
-	return resp
-}
-
-// hasCookie reports whether resp set a cookie with the given name.
-func hasCookie(resp *http.Response, name string) bool {
-	for _, c := range resp.Cookies() {
-		if c.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
 // readRecoveryRequired reads users.recovery_required for userID. It skips when
 // the column does not exist on this schema (recovery migration not applied) so
 // the assertion never fails spuriously on an older DB.
@@ -216,25 +149,27 @@ func TestRecoveryCodeSingleUseEndToEnd(t *testing.T) {
 func assertLegacyRecoveryEndpointRetired(t *testing.T) {
 	t.Helper()
 	client := jarClient(t)
-	req, err := http.NewRequest(http.MethodPost, mgmtBaseURL()+recoveryBeginPath, strings.NewReader(`{"user_id":"legacy-account","method":"code"}`))
-	if err != nil {
-		t.Fatalf("build legacy recovery request: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("POST /recovery/begin unreachable: %v", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read legacy recovery response: %v", err)
-	}
-	if resp.StatusCode != http.StatusGone {
-		t.Fatalf("POST /recovery/begin = %d, want 410\n%s", resp.StatusCode, body)
-	}
-	if !strings.Contains(string(body), "recovery_protocol_retired") {
-		t.Fatalf("legacy recovery response does not identify retired protocol: %s", body)
+	for _, path := range []string{recoveryBeginPath, "/recovery/complete"} {
+		req, err := http.NewRequest(http.MethodPost, mgmtBaseURL()+path, strings.NewReader(`{"user_id":"legacy-account","method":"code","code":"legacy-code"}`))
+		if err != nil {
+			t.Fatalf("build legacy recovery request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s unreachable: %v", path, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read legacy recovery response: %v", err)
+		}
+		if resp.StatusCode != http.StatusGone {
+			t.Fatalf("POST %s = %d, want 410\n%s", path, resp.StatusCode, body)
+		}
+		if !strings.Contains(string(body), "recovery_protocol_retired") {
+			t.Fatalf("POST %s did not identify retired protocol: %s", path, body)
+		}
 	}
 }
 
