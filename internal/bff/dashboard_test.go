@@ -136,6 +136,30 @@ func TestDashboardSecurityRecoveryRequiresCallerAndRendersRecoveryChoices(t *tes
 	}
 }
 
+func TestDashboardSecurityRecoveryCanonicalRouteRequiresAuthentication(t *testing.T) {
+	h := newTestDashHandler(t, &fakeDashConsentStore{}, &fakeDashSessionStore{}, &fakeDashCredStore{}, nil)
+	mux := http.NewServeMux()
+	h.Routes(mux)
+
+	for _, tc := range []struct {
+		name string
+		ctx  func(*http.Request) *http.Request
+		want int
+	}{
+		{name: "anonymous", ctx: func(r *http.Request) *http.Request { return r }, want: http.StatusUnauthorized},
+		{name: "authenticated", ctx: func(r *http.Request) *http.Request { return r.WithContext(ContextWithUserID(r.Context(), "user-a")) }, want: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.ctx(httptest.NewRequest(http.MethodGet, "/security/recovery", nil))
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("GET /security/recovery status = %d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
+}
+
 func authedCtxRequest(method, path, userID string) *http.Request {
 	r := httptest.NewRequest(method, path, nil)
 	return r.WithContext(ContextWithUserID(r.Context(), userID))

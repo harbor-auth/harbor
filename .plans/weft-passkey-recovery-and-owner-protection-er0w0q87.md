@@ -303,3 +303,10 @@ Resolve the production wiring blocker for regional browser recovery while preser
 3. Connect the real mail worker/dispatcher and recovery handlers at the management and hot-path composition roots.
 4. Add isolated database/Redis/local-mail runtime regression coverage for routes, proof consumption and replacement races.
 5. Run focused tests and repository gates, commit and push to the shared Weft branch.
+
+## Task 11: Make recovery settings, enrollment and browser journeys functional end to end
+
+- Trace settings API/persistence, fresh passkey checks, ownership and current templates.
+- Implement the authenticated GET /security/recovery journey and connect supported actions to production handlers.
+- Add isolated regression coverage and run browser preflight, relevant tests and repository gates.
+- Commit and push to the shared feature branch.
