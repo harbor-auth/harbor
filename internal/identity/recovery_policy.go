@@ -1,0 +1,74 @@
+package identity
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"errors"
+	"strconv"
+	"time"
+)
+
+// Recovery ceremony bounds are deliberately independent of signup and login
+// session clocks. Persisted deadlines may shorten these windows, never extend
+// them.
+const (
+	RecoveryRequestLifetime      = 30 * time.Minute
+	RecoveryEmailCodeLifetime    = 10 * time.Minute
+	RecoveryRegistrationLifetime = 5 * time.Minute
+	RecoveryAlertHold            = 15 * time.Minute
+)
+
+var ErrInvalidRecoveryPolicy = errors.New("identity: invalid recovery policy")
+
+type RecoveryPolicy string
+
+const (
+	RecoveryPolicyEmail            RecoveryPolicy = "email"
+	RecoveryPolicyProtected        RecoveryPolicy = "protected"
+	RecoveryPolicyBusinessTwoEmail RecoveryPolicy = "business_two_email"
+)
+
+// ValidateRecoveryPolicy fails closed for unknown persisted values and keeps
+// the business-only two-inbox option from being applied to personal accounts.
+func ValidateRecoveryPolicy(policy RecoveryPolicy, businessProtected bool) error {
+	switch policy {
+	case RecoveryPolicyEmail:
+		if businessProtected {
+			return ErrInvalidRecoveryPolicy
+		}
+	case RecoveryPolicyProtected:
+	case RecoveryPolicyBusinessTwoEmail:
+		if !businessProtected {
+			return ErrInvalidRecoveryPolicy
+		}
+	default:
+		return ErrInvalidRecoveryPolicy
+	}
+	return nil
+}
+
+// RecoveryCodeVerifier returns a keyed verifier suitable for the
+// recovery_request_contacts.code_verifier column. Callers must supply a
+// dedicated secret key (never a logging or encryption key) and bind the code
+// to request, contact and policy version so codes cannot cross ceremonies.
+func RecoveryCodeVerifier(key []byte, requestID, contactID string, policyVersion int64, code string) ([]byte, error) {
+	if len(key) < 32 || requestID == "" || contactID == "" || policyVersion < 1 || code == "" {
+		return nil, errors.New("identity: invalid recovery code verifier input")
+	}
+	h := hmac.New(sha256.New, key)
+	_, _ = h.Write([]byte("harbor-recovery-email-code-v1\x00"))
+	_, _ = h.Write([]byte(requestID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(contactID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strconv.FormatInt(policyVersion, 10)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(code))
+	return h.Sum(nil), nil
+}
+
+// RecoveryCodeMatches compares a submitted code verifier without leaking the
+// matching prefix through timing.
+func RecoveryCodeMatches(expected, actual []byte) bool {
+	return len(expected) == sha256.Size && hmac.Equal(expected, actual)
+}

@@ -48,6 +48,94 @@ WHERE r.id=sqlc.arg(id) AND r.user_id=s.user_id AND r.region=s.region
 UPDATE recovery_requests SET state='canceled', canceled_at=now()
 WHERE id=$1 AND region=$2 AND state IN ('pending','verified') AND expires_at>now();
 
+-- name: LockRecoveryRequest :one
+SELECT r.* FROM recovery_requests r
+JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.id=$1 AND r.region=$2 FOR UPDATE OF r;
+
+-- name: ListRecoveryRequestContacts :many
+SELECT rc.*, c.address_encrypted, c.address_hash, c.role
+FROM recovery_request_contacts rc
+JOIN recovery_contacts c ON c.id=rc.contact_id AND c.user_id=rc.user_id AND c.region=rc.region
+JOIN recovery_requests r ON r.id=rc.request_id AND r.user_id=rc.user_id AND r.region=rc.region
+JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE rc.request_id=$1 AND rc.region=$2 AND c.active AND c.verified_at IS NOT NULL
+ORDER BY c.role;
+
+-- name: QueueRecoveryMail :execrows
+INSERT INTO recovery_mail_deliveries(id,user_id,region,request_id,contact_id,message_kind,idempotency_key)
+SELECT sqlc.arg(id), r.user_id, r.region, r.id, sqlc.arg(contact_id), sqlc.arg(message_kind), sqlc.arg(idempotency_key)
+FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.id=sqlc.arg(request_id) AND r.region=sqlc.arg(region) AND r.state IN ('pending','verified')
+ AND r.expires_at>now()
+ON CONFLICT(region,idempotency_key) DO NOTHING;
+
+-- Claim is safe across worker replicas. The worker must acknowledge only after
+-- the mail provider accepts the message; failures release it with backoff.
+-- name: ClaimRecoveryMail :many
+WITH due AS (
+ SELECT d.id FROM recovery_mail_deliveries d
+ JOIN users u ON u.id=d.user_id AND u.region=d.region
+ LEFT JOIN recovery_requests r ON r.id=d.request_id AND r.user_id=d.user_id AND r.region=d.region
+ WHERE d.region=sqlc.arg(region) AND d.accepted_at IS NULL AND d.next_attempt_at<=now()
+  AND (d.request_id IS NULL OR (r.state IN ('pending','verified') AND r.expires_at>now()))
+ ORDER BY d.next_attempt_at,d.created_at FOR UPDATE OF d SKIP LOCKED
+ LIMIT sqlc.arg(batch_size)
+)
+UPDATE recovery_mail_deliveries d SET attempts=d.attempts+1,
+ next_attempt_at=now()+make_interval(secs=>LEAST(3600, power(2,LEAST(d.attempts,10))::integer))
+FROM due WHERE d.id=due.id RETURNING d.*;
+
+-- name: SetRecoveryMailPayload :execrows
+UPDATE recovery_mail_deliveries d SET payload_encrypted=sqlc.arg(payload_encrypted)
+FROM users u WHERE d.id=sqlc.arg(id) AND d.region=sqlc.arg(region) AND d.user_id=u.id AND d.region=u.region
+ AND d.accepted_at IS NULL AND (d.request_id IS NULL OR EXISTS (
+  SELECT 1 FROM recovery_requests r WHERE r.id=d.request_id AND r.user_id=d.user_id AND r.region=d.region
+   AND r.state IN ('pending','verified') AND r.expires_at>now()
+ ));
+
+-- name: MarkRecoveryMailAccepted :execrows
+UPDATE recovery_mail_deliveries d SET accepted_at=now()
+FROM users u WHERE d.id=$1 AND d.region=$2 AND d.user_id=u.id AND d.region=u.region
+ AND d.accepted_at IS NULL;
+
+-- name: MarkRecoveryAlertAccepted :execrows
+UPDATE recovery_request_contacts rc SET alert_accepted_at=now()
+FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE rc.request_id=sqlc.arg(request_id) AND rc.contact_id=sqlc.arg(contact_id)
+ AND rc.user_id=r.user_id AND rc.region=r.region AND rc.region=sqlc.arg(region)
+ AND r.state='pending' AND r.expires_at>now() AND rc.alert_accepted_at IS NULL;
+
+-- Only queue delayed codes after ALL required alerts have been accepted; the
+-- deadline is measured from the latest acceptance timestamp.
+-- name: QueueDueRecoveryCodes :many
+SELECT r.id AS request_id, rc.contact_id, rc.user_id, rc.region
+FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+JOIN recovery_request_contacts rc ON rc.request_id=r.id AND rc.user_id=r.user_id AND rc.region=r.region
+WHERE r.region=sqlc.arg(region) AND r.state='pending' AND r.expires_at>now()
+ AND r.policy_version=(SELECT s.policy_version FROM account_security_state s WHERE s.user_id=r.user_id AND s.region=r.region)
+ AND NOT EXISTS (SELECT 1 FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region AND x.alert_accepted_at IS NULL)
+ AND (SELECT max(x.alert_accepted_at) FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region) <= now()-interval '15 minutes'
+ AND rc.code_verifier IS NULL;
+
+-- name: StoreRecoveryEmailCodeVerifier :execrows
+UPDATE recovery_request_contacts rc SET code_verifier=$4, code_expires_at=LEAST(now()+interval '10 minutes',r.expires_at)
+FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE rc.request_id=$1 AND rc.contact_id=$2 AND rc.region=$3 AND rc.request_id=r.id AND rc.user_id=r.user_id AND rc.region=r.region
+ AND r.state='pending' AND r.expires_at>now() AND rc.alert_accepted_at IS NOT NULL AND rc.code_verifier IS NULL;
+
+-- name: ConsumeRecoveryEmailCode :execrows
+UPDATE recovery_request_contacts rc SET code_consumed_at=now()
+FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE rc.request_id=$1 AND rc.contact_id=$2 AND rc.region=$3 AND rc.request_id=r.id AND rc.user_id=r.user_id AND rc.region=r.region
+ AND r.state='pending' AND r.expires_at>now() AND rc.code_expires_at>now() AND rc.code_consumed_at IS NULL AND rc.code_verifier=$4;
+
+-- name: RecordRecoveryAuditEvent :exec
+INSERT INTO recovery_audit_events(id,user_id,region,request_id,event_type)
+SELECT sqlc.arg(id),r.user_id,r.region,r.id,sqlc.arg(event_type)
+FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.id=sqlc.arg(request_id) AND r.region=sqlc.arg(region);
+
 -- name: CreateRecoveryContact :one
 INSERT INTO recovery_contacts(id,user_id,region,address_hash,address_encrypted,verified_at,role)
 SELECT sqlc.arg(id),u.id,u.region,sqlc.arg(address_hash),sqlc.arg(address_encrypted),sqlc.arg(verified_at),sqlc.arg(role)
@@ -62,6 +150,14 @@ INSERT INTO recovery_attempt_budgets(region,subject_hash,window_started_at,attem
 VALUES($1,$2,$3,1) ON CONFLICT(region,subject_hash,window_started_at)
 DO UPDATE SET attempts=recovery_attempt_budgets.attempts+1,updated_at=now()
 RETURNING *;
+
+-- name: TryConsumeRecoveryAttemptBudget :one
+INSERT INTO recovery_attempt_budgets(region,subject_hash,window_started_at,attempts)
+VALUES(sqlc.arg(region),sqlc.arg(subject_hash),sqlc.arg(window_started_at),1)
+ON CONFLICT(region,subject_hash,window_started_at) DO UPDATE
+ SET attempts=recovery_attempt_budgets.attempts+1,updated_at=now()
+ WHERE recovery_attempt_budgets.attempts < sqlc.arg(max_attempts)
+RETURNING attempts;
 
 -- name: ConsumeRecoveryTOTPTimeStep :execrows
 INSERT INTO recovery_totp_steps(user_id,region,factor_id,time_step)
