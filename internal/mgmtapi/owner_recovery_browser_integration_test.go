@@ -45,11 +45,15 @@ import (
 // middleware, management handlers, SQL, Redis, mail worker and Chromium WebAuthn
 // virtual authenticator against isolated local services.
 func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("set TEST_DATABASE_URL and REDIS_URL for isolated integration services")
+	databaseURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if databaseURL == "" {
+		databaseURL = strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	}
+	if databaseURL == "" {
+		t.Fatal("DATABASE_URL is required for the owner recovery browser integration test")
 	}
 	ctx := context.Background()
-	admin, err := pgxpool.New(ctx, os.Getenv("TEST_DATABASE_URL"))
+	admin, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +67,7 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 			t.Errorf("drop isolated integration schema: %v", dropErr)
 		}
 	}()
-	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +276,7 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture := map[string]string{"baseURL": strings.Replace(https.URL, "127.0.0.1", "localhost", 1), "sessionCookie": sessionID, "rpId": "localhost", "credentialId": base64.StdEncoding.EncodeToString(credID), "privateKey": base64.StdEncoding.EncodeToString(privateDER), "userId": enrolled.UserID, "region": "EU", "clientId": clientID, "ownerEmail": ownerEmail}
+	fixture := map[string]string{"baseURL": strings.Replace(https.URL, "127.0.0.1", "localhost", 1), "sessionCookie": sessionID, "rpId": "localhost", "credentialId": base64.StdEncoding.EncodeToString(credID), "privateKey": base64.StdEncoding.EncodeToString(privateDER), "userId": enrolled.UserID, "region": "EU", "clientId": clientID, "ownerEmail": ownerEmail, "chromeExecutable": recoveryChromeExecutable(t)}
 	jsonData, err := json.Marshal(fixture)
 	if err != nil {
 		t.Fatal(err)
@@ -282,16 +286,8 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := filepath.Join("testdata", "owner_recovery_browser.cjs")
-	nodePath, err := exec.Command("npm", "root", "-g").Output()
-	if err != nil {
-		t.Fatalf("find global Playwright Node package path (or set PLAYWRIGHT_NODE_PATH): %v", err)
-	}
-	playwrightNodePath := strings.TrimSpace(string(nodePath))
-	if configured := os.Getenv("PLAYWRIGHT_NODE_PATH"); configured != "" {
-		playwrightNodePath = configured
-	}
 	cmd := exec.Command("node", script, fixturePath)
-	cmd.Env = append(os.Environ(), "NODE_PATH="+playwrightNodePath, "PLAYWRIGHT_SKIP_BROWSER_GC=1")
+	cmd.Env = append(os.Environ(), "PLAYWRIGHT_SKIP_BROWSER_GC=1")
 	if out, e := cmd.CombinedOutput(); e != nil {
 		t.Fatalf("Chromium owner journey failed: %v\n%s", e, out)
 	} else {
@@ -314,6 +310,20 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	if ready, e := versionStore.BusinessRecoveryReady(ctx, "fixture-after", clientID, "EU"); e != nil || !ready {
 		t.Fatalf("new login readiness: %v %v", ready, e)
 	}
+}
+
+func recoveryChromeExecutable(t *testing.T) string {
+	t.Helper()
+	for _, candidate := range []string{os.Getenv("CHROME_BIN"), "google-chrome", "google-chrome-stable", "chromium", "chromium-browser"} {
+		if candidate == "" {
+			continue
+		}
+		if path, err := exec.LookPath(candidate); err == nil {
+			return path
+		}
+	}
+	t.Fatal("Chrome or Chromium is required for the owner recovery browser integration test (set CHROME_BIN)")
+	return ""
 }
 
 type browserSignupMail struct{ code string }

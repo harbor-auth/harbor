@@ -6,7 +6,7 @@ const { chromium } = require('playwright');
   const fixture = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
   const browser = await chromium.launch({
     headless: true,
-    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || '/usr/local/lib/playwright-browsers/chromium-1243/chrome-linux64/chrome',
+    executablePath: fixture.chromeExecutable,
     args: ['--no-sandbox'],
   });
   try {

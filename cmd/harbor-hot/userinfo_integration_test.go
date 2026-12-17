@@ -25,6 +25,7 @@ import (
 	"github.com/harbor-auth/harbor/internal/identity"
 	"github.com/harbor-auth/harbor/internal/oidc"
 	"github.com/harbor-auth/harbor/internal/region"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -90,6 +91,15 @@ func TestProductionUserInfoHTTPChain(t *testing.T) {
 	if _, err = pool.Exec(t.Context(), "UPDATE users SET status='active' WHERE id=$1", user.UserID); err != nil {
 		t.Fatal(err)
 	}
+	var pgUserID pgtype.UUID
+	if err := pgUserID.Scan(user.UserID); err != nil {
+		t.Fatalf("parse authorization user id: %v", err)
+	}
+	sessionVersion, err := db.New(pool).AdvanceAccountSessionVersion(t.Context(), db.AdvanceAccountSessionVersionParams{UserID: pgUserID, Region: "EU"})
+	if err != nil {
+		t.Fatalf("advance account session version for stale-code check: %v", err)
+	}
+	staleSessionVersion := sessionVersion - 1
 	if _, err = pool.Exec(t.Context(), `INSERT INTO relying_parties(client_id,name,token_format,token_endpoint_auth_method,sector_id,redirect_uris,scopes_allowed) VALUES ('region-client','Region client','jwt','none','site.example',ARRAY['https://site.example/cb'],ARRAY['openid','email'])`); err != nil {
 		t.Fatal(err)
 	}
@@ -109,10 +119,28 @@ func TestProductionUserInfoHTTPChain(t *testing.T) {
 	codes := oidc.NewRedisAuthCodeStore(rdb, time.Minute)
 	verifier := strings.Repeat("v", 43)
 	challenge := sha256.Sum256([]byte(verifier))
+	staleCode := uuid.NewString()
+	if err = codes.Save(t.Context(), oidc.AuthCode{Code: staleCode, ClientID: "region-client", RedirectURI: "https://site.example/cb", Scope: "openid", Subject: grant.PairwiseSub, UserID: user.UserID, Region: "EU", SessionVersion: staleSessionVersion, GrantID: grant.ID, Nonce: "stale-nonce", CodeChallenge: base64.RawURLEncoding.EncodeToString(challenge[:]), CodeChallengeMethod: "S256", ExpiresAt: time.Now().Add(time.Minute), AuthTime: time.Now()}); err != nil {
+		t.Fatalf("save pre-cutover authorization-code fixture: %v", err)
+	}
+	staleForm := url.Values{"grant_type": {"authorization_code"}, "code": {staleCode}, "client_id": {"region-client"}, "redirect_uri": {"https://site.example/cb"}, "code_verifier": {verifier}}
+	staleRequest := httptest.NewRequest(http.MethodPost, "https://eu.harbor.id/token", strings.NewReader(staleForm.Encode()))
+	staleRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	staleResponse := httptest.NewRecorder()
+	handler.ServeHTTP(staleResponse, staleRequest)
+	var rejectedTokens map[string]json.RawMessage
+	if staleResponse.Code != http.StatusBadRequest || json.Unmarshal(staleResponse.Body.Bytes(), &rejectedTokens) != nil {
+		t.Fatalf("pre-cutover code response status = %d, want a JSON invalid-grant response", staleResponse.Code)
+	}
+	for _, key := range []string{"access_token", "id_token", "refresh_token"} {
+		if _, present := rejectedTokens[key]; present {
+			t.Fatalf("pre-cutover code response unexpectedly contains %s", key)
+		}
+	}
 	var sharedToken string
 	for _, scope := range []string{"openid", "openid email"} {
 		code := uuid.NewString()
-		if err = codes.Save(t.Context(), oidc.AuthCode{Code: code, ClientID: "region-client", RedirectURI: "https://site.example/cb", Scope: scope, Subject: grant.PairwiseSub, UserID: user.UserID, GrantID: grant.ID, Nonce: "nonce", CodeChallenge: base64.RawURLEncoding.EncodeToString(challenge[:]), CodeChallengeMethod: "S256", ExpiresAt: time.Now().Add(time.Minute), AuthTime: time.Now()}); err != nil {
+		if err = codes.Save(t.Context(), oidc.AuthCode{Code: code, ClientID: "region-client", RedirectURI: "https://site.example/cb", Scope: scope, Subject: grant.PairwiseSub, UserID: user.UserID, Region: "EU", SessionVersion: sessionVersion, GrantID: grant.ID, Nonce: "nonce", CodeChallenge: base64.RawURLEncoding.EncodeToString(challenge[:]), CodeChallengeMethod: "S256", ExpiresAt: time.Now().Add(time.Minute), AuthTime: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {

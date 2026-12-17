@@ -188,7 +188,7 @@ func chromeDocument(t *testing.T, target string) string {
 	cmd.Stdout = &output
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("Chrome document probe: %v", err)
+		t.Fatalf("Chrome document probe: %v (stderr: %s)", err, strings.TrimSpace(stderr.String()))
 	}
 	return output.String()
 }
