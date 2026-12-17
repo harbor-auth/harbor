@@ -30,6 +30,11 @@
 <p class="warning">Replacing your passkeys retires every previous passkey and signs you out of Harbor and Cloud. Afterward, sign in again with the new passkey.</p>
 <button id="replace-button" class="button" type="button">Register one replacement passkey</button>
 </section>
+<section id="post-recovery" hidden>
+<p>For another recovery option, sign in again and add an authenticator app in Security. You can also save offline recovery codes or add a spare passkey.</p>
+<a class="button" href="/signin?return_to=%2Fsecurity%2Frecovery">Add an authenticator app</a>
+<a href="/signin">Maybe later</a>
+</section>
 <p id="status" role="status" aria-live="polite"></p>
 <p><a href="/signin">Return to sign in</a></p>
 </section></main>
@@ -46,7 +51,7 @@
   function poll(){fetch("/recovery/status",{credentials:"same-origin"}).then(function(r){return r.json();}).then(function(x){if(x.state==="verified"){proofSection.hidden=true;replacementSection.hidden=false;status("Your proofs are verified. Register one replacement passkey.");return;}if(x.state==="waiting"&&x.wait_until){document.getElementById("pending-copy").textContent="The recovery hold is still active. You may continue after "+new Date(x.wait_until).toLocaleTimeString()+".";}timer=setTimeout(poll,5000);}).catch(function(){timer=setTimeout(poll,8000);});}
   document.getElementById("start-form").addEventListener("submit",function(e){e.preventDefault();var email=document.getElementById("account-email").value,backup=document.getElementById("backup-email").value;post("/recovery/start",{email:email,recovery_email:backup}).then(function(r){if(!r.ok)throw Error();proofSection.hidden=false;status("If that account can use recovery, instructions are on the way. This page is bound to this browser.");poll();}).catch(function(){status("Recovery is temporarily unavailable. Try again later.",true);});});
   document.getElementById("verify-button").addEventListener("click",function(){var proofs=[{method:document.getElementById("first-method").value,code:document.getElementById("first-code").value}];var secondMethod=document.getElementById("second-method").value,secondCode=document.getElementById("second-code").value;if(secondMethod&&secondCode)proofs.push({method:secondMethod,code:secondCode});post("/recovery/proof",{proofs:proofs}).then(function(r){if(!r.ok)throw Error();proofSection.hidden=true;replacementSection.hidden=false;status("Your proofs are verified. Register one replacement passkey.");}).catch(function(){status("We could not verify those proofs. Check the codes and try again.",true);});});
-  document.getElementById("replace-button").addEventListener("click",function(){var button=this;button.disabled=true;post("/recovery/replacement/begin",{}).then(function(r){if(!r.ok)throw Error();return r.json();}).then(function(o){return navigator.credentials.create({publicKey:decodeCreation(o)});}).then(function(c){if(!c)throw Error();return post("/recovery/replacement/finish",encodeAttestation(c));}).then(function(r){if(!r.ok)throw Error();status("Passkey replaced. Sign in again with your new passkey.");setTimeout(function(){window.location.assign("/signin");},1000);}).catch(function(){button.disabled=false;status("We could not register the replacement passkey. Try again while this request is active.",true);});});
+  document.getElementById("replace-button").addEventListener("click",function(){var button=this;button.disabled=true;post("/recovery/replacement/begin",{}).then(function(r){if(!r.ok)throw Error();return r.json();}).then(function(o){return navigator.credentials.create({publicKey:decodeCreation(o)});}).then(function(c){if(!c)throw Error();return post("/recovery/replacement/finish",encodeAttestation(c));}).then(function(r){if(!r.ok)throw Error();replacementSection.hidden=true;document.getElementById("post-recovery").hidden=false;status("Passkey replaced. Sign in again with your new passkey to review recovery options.");}).catch(function(){button.disabled=false;status("We could not register the replacement passkey. Try again while this request is active.",true);});});
 })();
 </script>
 </body>

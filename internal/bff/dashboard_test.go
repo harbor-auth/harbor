@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -129,9 +130,25 @@ func TestDashboardSecurityRecoveryRequiresCallerAndRendersRecoveryChoices(t *tes
 	if rec.Code != http.StatusOK {
 		t.Fatalf("authenticated status = %d, want 200", rec.Code)
 	}
-	for _, want := range []string{"15 minutes", "two distinct verified email addresses", "Maybe later", "fresh passkey assertion"} {
+	for _, want := range []string{"15 minutes", "two distinct verified email addresses", "Maybe later", "fresh passkey assertion", `id="backup-email" type="email"`, `id="verify-backup"`, `id="enable-two-email"`, `/security/recovery/contact/verify`, `/security/recovery/owner/assertion/finish`, "Sign in again to see your updated recovery readiness."} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Errorf("security page missing %q", want)
+		}
+	}
+	if strings.Contains(rec.Body.String(), `href="/dashboard/security#business-title"`) {
+		t.Fatal("business recovery still links back to itself")
+	}
+}
+
+func TestRecoveryPageOffersAuthenticatorAfterReplacement(t *testing.T) {
+	content, err := os.ReadFile("../../web/templates/recovery.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(content)
+	for _, want := range []string{`id="post-recovery"`, "Add an authenticator app", "Maybe later", `return_to=%2Fsecurity%2Frecovery`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("recovery page missing post-recovery action %q", want)
 		}
 	}
 }
