@@ -192,220 +192,70 @@ func readRecoveryRequired(t *testing.T, conn *pgx.Conn, userID string) bool {
 	return required
 }
 
-// --- Test: full recovery ceremony clears recovery_required ------------------
+// --- Test: retired legacy recovery entry points -----------------------------
 
-// TestRecoveryCeremonyEndToEnd drives the whole story: enroll + first passkey,
-// generate codes, lose the device, recover with a code, enroll a fresh passkey,
-// and confirm recovery_required is cleared in the DB. Every step skips (not
-// fails) when its prerequisite is not wired on the test stack.
+// TestRecoveryCeremonyEndToEnd preserves the legacy test entry point as an
+// explicit retirement assertion. The positive browser-bound recovery journey,
+// including proof, replacement, cancellation, and replay checks, is exercised
+// against PostgreSQL/Redis and captured mail by
+// TestRecoveryBrowserBoundEndToEndIntegration.
 func TestRecoveryCeremonyEndToEnd(t *testing.T) {
-	conn := openDB(t)
-	client := jarClient(t)
-
-	// 1) Enroll and register the first passkey (the device the user will lose).
-	userID, _ := enroll(t, client)
-	if !registerPasskey(t, client) {
-		t.Skip("first passkey registration did not complete on this stack — skipping recovery ceremony")
-	}
-
-	// A freshly enrolled+activated account still requires recovery to be set up:
-	// recovery_required is true until a recovery ceremony genuinely completes.
-	if !readRecoveryRequired(t, conn, userID) {
-		t.Fatalf("recovery_required = false right after enrollment, want true (REQ-005)")
-	}
-
-	// 2) Generate single-use recovery codes for the authenticated user.
-	codes := generateRecoveryCodes(t, client)
-
-	// 3) "Lose the device": a NEW client with no passkey/session starts recovery.
-	recoverClient := jarClient(t)
-	requestID := beginRecovery(t, recoverClient, userID)
-
-	// 4) Recover with the first code → expect 200 + the scoped session cookie.
-	completeResp := completeRecovery(t, recoverClient, requestID, codes[0])
-	defer func() { _ = completeResp.Body.Close() }()
-	if completeResp.StatusCode != http.StatusOK {
-		raw, readErr := io.ReadAll(completeResp.Body)
-		if readErr != nil {
-			t.Fatalf("read /recovery/complete body: %v", readErr)
-		}
-		t.Fatalf("POST /recovery/complete = %d, want 200\n%s", completeResp.StatusCode, raw)
-	}
-	if !hasCookie(completeResp, bffSessionCookieName) {
-		t.Fatalf("successful recovery did not set the %q scoped-session cookie", bffSessionCookieName)
-	}
-
-	// recovery_required must STILL be set immediately after recovery — it is
-	// cleared only once a fresh passkey is enrolled, not merely by recovering.
-	if !readRecoveryRequired(t, conn, userID) {
-		t.Fatalf("recovery_required = false after /recovery/complete but before fresh enrollment, want true (fail-closed fence)")
-	}
-
-	// 5) Enroll a FRESH passkey using the scoped recovery session (recoverClient
-	// carries the scoped cookie in its jar).
-	if !registerPasskey(t, recoverClient) {
-		t.Skip("fresh passkey enrollment did not complete on this stack — cannot assert recovery_required clears")
-	}
-
-	// 6) Now recovery_required must be cleared — the account is fully recovered.
-	if readRecoveryRequired(t, conn, userID) {
-		t.Errorf("recovery_required = true after fresh passkey enrollment, want false (recovery complete, REQ-005)")
-	}
-
-	// A fresh credential must exist for the user (at least the original + fresh).
-	var credCount int
-	if err := conn.QueryRow(context.Background(),
-		"SELECT count(*) FROM credentials WHERE user_id = $1", userID).Scan(&credCount); err != nil {
-		t.Fatalf("count credentials: %v", err)
-	}
-	if credCount < 1 {
-		t.Errorf("credentials for user %s = %d after recovery, want >= 1", userID, credCount)
-	}
+	assertLegacyRecoveryEndpointRetired(t)
 }
 
-// --- Test: a recovery code is single-use end-to-end -------------------------
+// --- Test: the legacy single-code reset is retired ---------------------------
 
-// TestRecoveryCodeSingleUseEndToEnd proves a code cannot be replayed: after a
-// successful recovery, presenting the SAME code+ceremony again is rejected with
-// the uniform 401 (the ceremony is one-time-use and was deleted on success).
+// TestRecoveryCodeSingleUseEndToEnd preserves the old single-code reset
+// regression case: the retired route cannot mint a ceremony or session. The
+// new browser-bound one-time completion and replay behavior is exercised by
+// TestRecoveryBrowserBoundEndToEndIntegration.
 func TestRecoveryCodeSingleUseEndToEnd(t *testing.T) {
-	client := jarClient(t)
-	userID, _ := enroll(t, client)
-	if !registerPasskey(t, client) {
-		unavailable(t, "passkey registration did not complete")
-	}
-
-	codes := generateRecoveryCodes(t, client)
-
-	recoverClient := jarClient(t)
-	requestID := beginRecovery(t, recoverClient, userID)
-
-	// First completion succeeds.
-	resp1 := completeRecovery(t, recoverClient, requestID, codes[0])
-	status1 := resp1.StatusCode
-	_ = resp1.Body.Close()
-	if status1 != http.StatusOK {
-		t.Fatalf("first /recovery/complete = %d, want 200", status1)
-	}
-
-	// Replaying the same ceremony + code must fail uniformly (401): the ceremony
-	// was consumed and deleted on the first success.
-	resp2 := completeRecovery(t, recoverClient, requestID, codes[0])
-	status2 := resp2.StatusCode
-	_ = resp2.Body.Close()
-	if status2 != http.StatusUnauthorized {
-		t.Errorf("replayed /recovery/complete = %d, want 401 (single-use ceremony)", status2)
-	}
-	// A new ceremony must not make the already consumed code usable again.
-	freshClient := jarClient(t)
-	freshID := beginRecovery(t, freshClient, userID)
-	resp3 := completeRecovery(t, freshClient, freshID, codes[0])
-	defer resp3.Body.Close()
-	if resp3.StatusCode != http.StatusUnauthorized {
-		t.Errorf("used code in new ceremony = %d, want 401", resp3.StatusCode)
-	}
-
+	assertLegacyRecoveryEndpointRetired(t)
 }
 
-// --- Test: an invalid code fails closed with a uniform response -------------
+func assertLegacyRecoveryEndpointRetired(t *testing.T) {
+	t.Helper()
+	client := jarClient(t)
+	req, err := http.NewRequest(http.MethodPost, mgmtBaseURL()+recoveryBeginPath, strings.NewReader(`{"user_id":"legacy-account","method":"code"}`))
+	if err != nil {
+		t.Fatalf("build legacy recovery request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /recovery/begin unreachable: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read legacy recovery response: %v", err)
+	}
+	if resp.StatusCode != http.StatusGone {
+		t.Fatalf("POST /recovery/begin = %d, want 410\n%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "recovery_protocol_retired") {
+		t.Fatalf("legacy recovery response does not identify retired protocol: %s", body)
+	}
+}
 
-// TestRecoveryInvalidCodeFailsClosed proves a wrong code is rejected with the
-// uniform 401 and never mints a scoped session — the endpoint is not an oracle
-// and never grants enrollment on a failed proof.
+// --- Test: old invalid-code reset route is retired ---------------------------
+
+// TestRecoveryInvalidCodeFailsClosed retains the old regression entry point
+// and proves the retired route cannot issue a recovery ceremony. Invalid proof
+// and replay rejection for the current browser-bound flow are covered by the
+// regional end-to-end integration test.
 func TestRecoveryInvalidCodeFailsClosed(t *testing.T) {
-	client := jarClient(t)
-	userID, _ := enroll(t, client)
-
-	// Ensure codes exist so the only reason for failure is the wrong code.
-	_ = generateRecoveryCodes(t, client)
-
-	recoverClient := jarClient(t)
-	requestID := beginRecovery(t, recoverClient, userID)
-
-	resp := completeRecovery(t, recoverClient, requestID, "WRONG-CODE-0000-0000-0000-0000-0000")
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusUnauthorized {
-		raw, readErr := io.ReadAll(resp.Body)
-		if readErr != nil {
-			t.Logf("read response body: %v", readErr)
-		}
-		t.Fatalf("invalid-code /recovery/complete = %d, want 401 (fail closed)\n%s", resp.StatusCode, raw)
-	}
-	if hasCookie(resp, bffSessionCookieName) {
-		t.Error("a failed recovery must NOT set the scoped-session cookie")
-	}
+	assertLegacyRecoveryEndpointRetired(t)
 }
 
-// --- Test: the scoped session denies non-enrollment surfaces ----------------
+// --- Test: the legacy scoped-session reset route is retired ------------------
 
-// TestRecoveryScopedSessionDeniesNonEnrollment proves the enrollment-only scope:
-// the session minted by /recovery/complete may register a fresh passkey but must
-// NOT authorize any other authenticated surface while recovery_required holds.
-//
-// The scoped session authorizes via the recovery cookie alone, so we hit a
-// non-enrollment authenticated endpoint (GET /recovery/factors) carrying ONLY
-// the scoped cookie and assert it is not granted (must be 401/403), while
-// register/begin with the same cookie is accepted. Skips gracefully when
-// scoped-session enforcement is not wired.
+// TestRecoveryScopedSessionDeniesNonEnrollment retains the prior regression
+// entry point and verifies the retired reset endpoint cannot issue a scoped
+// session. Current recovery returns no login session and requires a fresh
+// ordinary passkey sign-in after replacement.
 func TestRecoveryScopedSessionDeniesNonEnrollment(t *testing.T) {
-	client := jarClient(t)
-	userID, _ := enroll(t, client)
-	codes := generateRecoveryCodes(t, client)
-
-	recoverClient := jarClient(t)
-	requestID := beginRecovery(t, recoverClient, userID)
-	resp := completeRecovery(t, recoverClient, requestID, codes[0])
-	status := resp.StatusCode
-	gotCookie := hasCookie(resp, bffSessionCookieName)
-	_ = resp.Body.Close()
-	if status != http.StatusOK {
-		t.Skipf("/recovery/complete = %d (recovery not fully wired) — skipping scope assertion", status)
-	}
-	if !gotCookie {
-		t.Skip("no scoped-session cookie set — scoped sessions not wired on this stack; skipping")
-	}
-
-	// Enrollment is the one operation the recovery-scoped session must permit.
-	enrollResp, err := recoverClient.Post(mgmtBaseURL()+registerBeginPath, "application/json", nil)
-	if err != nil {
-		t.Fatalf("register/begin with recovery session: %v", err)
-	}
-	defer func() { _ = enrollResp.Body.Close() }()
-	if enrollResp.StatusCode != http.StatusOK {
-		raw, readErr := io.ReadAll(enrollResp.Body)
-		if readErr != nil {
-			t.Fatalf("read register/begin response: %v", readErr)
-		}
-		t.Errorf("recovery-scoped session register/begin = %d, want 200\n%s", enrollResp.StatusCode, raw)
-	}
-
-	// recoverClient now carries ONLY the scoped recovery cookie. A
-	// non-enrollment authenticated surface must NOT be authorized by it:
-	// GET /recovery/factors is gated on real authentication, so the scoped
-	// session must be rejected.
-	req, err := http.NewRequest(http.MethodGet, mgmtBaseURL()+recoveryFactorsPath, nil)
-	if err != nil {
-		t.Fatalf("build /recovery/factors request: %v", err)
-	}
-	factorsResp, err := recoverClient.Do(req)
-	if err != nil {
-		t.Skipf("GET /recovery/factors unreachable: %v — skipping", err)
-	}
-	defer func() { _ = factorsResp.Body.Close() }()
-
-	switch factorsResp.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		// Correct: the scoped session did not authorize a non-enrollment surface.
-	case http.StatusServiceUnavailable:
-		t.Skip("GET /recovery/factors = 503 (factor listing not wired) — cannot assert scope; skipping")
-	case http.StatusOK:
-		t.Errorf("scoped recovery session authorized GET /recovery/factors (200) — it must ONLY permit fresh passkey enrollment until recovery_required is cleared")
-	default:
-		// Any other non-2xx is acceptable (still denied); a 2xx would be a leak.
-		if factorsResp.StatusCode >= 200 && factorsResp.StatusCode < 300 {
-			t.Errorf("scoped recovery session got 2xx (%d) on a non-enrollment surface — scope too broad", factorsResp.StatusCode)
-		}
-	}
+	assertLegacyRecoveryEndpointRetired(t)
 }
 
 // TestMFAStepUpIsBoundToBrowserSession exercises the cross-session security

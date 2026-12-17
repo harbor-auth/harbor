@@ -1198,7 +1198,7 @@ func TestRecoveryAudit_WriteErrorIsSwallowed(t *testing.T) {
 
 // --- routing ---
 
-func TestRoutesRetiresLegacyRecovery(t *testing.T) {
+func TestRoutesRegistersRecovery(t *testing.T) {
 	s, _ := newRecoveryServer(&fakeRecoveryCodeGenerator{}, &fakeRecoveryCodeStore{}, &fakeRecoveryVerifier{})
 	mux := http.NewServeMux()
 	s.Routes(mux)

@@ -130,7 +130,7 @@ func (v runtimeRecoveryTOTP) VerifyRecoveryTOTP(_ context.Context, _, code strin
 	return v.factorID, 42, nil
 }
 
-func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
+func TestRecoveryBrowserBoundEndToEndIntegration(t *testing.T) {
 	ctx := context.Background()
 	dsn := requiredIntegrationDatabaseURL(t)
 	admin, err := pgxpool.New(ctx, dsn)
@@ -259,6 +259,7 @@ func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
 	if browserCookie == nil {
 		t.Fatal("start did not set the browser binding cookie")
 	}
+	browserHash := recoveryBrowserHash(browserCookie.Value)
 	mailer := &runtimeRecoveryMailCapture{}
 	dispatcher, err := workers.NewEncryptedRecoveryMailDispatcher(lookupKey, mailer)
 	if err != nil {
@@ -419,10 +420,30 @@ func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT state FROM recovery_requests WHERE id=$1`, requestID).Scan(&public.State); err != nil || public.State != "canceled" {
 		t.Fatalf("cancellation state=%q, err=%v", public.State, err)
 	}
-	secondBrowser := recoveryBrowserHash("second-browser-cookie")
-	if err := protocol.Start(ctx, "EU", secondBrowser, email, "", ""); err != nil {
-		t.Fatalf("start second request: %v", err)
+	if _, err := protocol.BeginReplacement(ctx, "EU", browserHash); err == nil {
+		t.Fatal("canceled browser-bound recovery request began passkey replacement")
 	}
+	if err := protocol.VerifyProofs(ctx, "EU", browserHash, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: proofCode}}}); err == nil {
+		t.Fatal("canceled browser-bound recovery request accepted a previously valid proof")
+	}
+	secondStart := recoveryMutationRequest(http.MethodPost, "/recovery/start", `{"email":"`+email+`"}`)
+	secondStart.Host = "EU"
+	secondStart.Header.Set("Origin", "https://EU")
+	secondStartRec := httptest.NewRecorder()
+	operations.ServeHTTP(secondStartRec, secondStart)
+	if secondStartRec.Code != http.StatusAccepted {
+		t.Fatalf("start second browser-bound request returned %d: %s", secondStartRec.Code, secondStartRec.Body.String())
+	}
+	var secondBrowserCookie *http.Cookie
+	for _, cookie := range secondStartRec.Result().Cookies() {
+		if cookie.Name == RecoveryBrowserCookieName {
+			secondBrowserCookie = cookie
+		}
+	}
+	if secondBrowserCookie == nil {
+		t.Fatal("second recovery start did not set browser binding cookie")
+	}
+	secondBrowser := recoveryBrowserHash(secondBrowserCookie.Value)
 	if err := mailWorker.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -440,24 +461,44 @@ func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
 	if err := protocol.VerifyProofs(ctx, "EU", secondBrowser, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: secondCode}}}); err != nil {
 		t.Fatalf("verify second recovery request: %v", err)
 	}
-	options, err := protocol.BeginReplacement(ctx, "EU", secondBrowser)
-	if err != nil {
-		t.Fatalf("begin second replacement: %v", err)
+	beginRequest = recoveryMutationRequest(http.MethodPost, "/recovery/replacement/begin", `{}`)
+	beginRequest.Host = "EU"
+	beginRequest.Header.Set("Origin", "https://EU")
+	beginRequest.AddCookie(secondBrowserCookie)
+	beginRec = httptest.NewRecorder()
+	operations.ServeHTTP(beginRec, beginRequest)
+	if beginRec.Code != http.StatusOK {
+		t.Fatalf("begin second replacement returned %d: %s", beginRec.Code, beginRec.Body.String())
 	}
 	var creation struct {
 		PublicKey struct {
 			Challenge string `json:"challenge"`
 		} `json:"publicKey"`
 	}
-	if err := json.Unmarshal(options, &creation); err != nil {
+	if err := json.Unmarshal(beginRec.Body.Bytes(), &creation); err != nil {
 		t.Fatal(err)
 	}
 	attestation, err := forgeRuntimeRecoveryAttestation("example.test", "https://example.test", creation.PublicKey.Challenge)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := protocol.FinishReplacement(ctx, "EU", secondBrowser, attestation); err != nil {
-		t.Fatalf("finish bound WebAuthn replacement: %v", err)
+	validFinishRequest := recoveryMutationRequest(http.MethodPost, "/recovery/replacement/finish", string(attestation))
+	validFinishRequest.Host = "EU"
+	validFinishRequest.Header.Set("Origin", "https://EU")
+	validFinishRequest.AddCookie(secondBrowserCookie)
+	validFinishRec := httptest.NewRecorder()
+	operations.ServeHTTP(validFinishRec, validFinishRequest)
+	if validFinishRec.Code != http.StatusOK {
+		t.Fatalf("finish bound WebAuthn replacement returned %d: %s", validFinishRec.Code, validFinishRec.Body.String())
+	}
+	clearedBrowserCookie := false
+	for _, cookie := range validFinishRec.Result().Cookies() {
+		if cookie.Name == RecoveryBrowserCookieName && cookie.MaxAge < 0 {
+			clearedBrowserCookie = true
+		}
+	}
+	if !clearedBrowserCookie {
+		t.Fatal("successful browser-bound replacement did not clear recovery cookie")
 	}
 	if err := pool.QueryRow(ctx, `SELECT state FROM recovery_requests WHERE id=$1`, secondRequest).Scan(&public.State); err != nil || public.State != "completed" {
 		t.Fatalf("replacement request state=%q err=%v", public.State, err)
@@ -465,6 +506,21 @@ func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
 	var credentialCount int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM credentials WHERE user_id=$1 AND region='EU' AND type='passkey'`, pgtype.UUID{Bytes: userID, Valid: true}).Scan(&credentialCount); err != nil || credentialCount != 1 {
 		t.Fatalf("replacement credentials=%d err=%v", credentialCount, err)
+	}
+	replayRequest := recoveryMutationRequest(http.MethodPost, "/recovery/replacement/finish", string(attestation))
+	replayRequest.Host = "EU"
+	replayRequest.Header.Set("Origin", "https://EU")
+	replayRequest.AddCookie(secondBrowserCookie)
+	replayRec := httptest.NewRecorder()
+	operations.ServeHTTP(replayRec, replayRequest)
+	if replayRec.Code != http.StatusUnauthorized {
+		t.Fatalf("replayed browser-bound replacement returned %d, want 401: %s", replayRec.Code, replayRec.Body.String())
+	}
+	if _, err := protocol.BeginReplacement(ctx, "EU", secondBrowser); err == nil {
+		t.Fatal("completed recovery request began another replacement ceremony")
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM credentials WHERE user_id=$1 AND region='EU' AND type='passkey'`, pgtype.UUID{Bytes: userID, Valid: true}).Scan(&credentialCount); err != nil || credentialCount != 1 {
+		t.Fatalf("replayed replacement changed credential count to %d err=%v", credentialCount, err)
 	}
 }
 
