@@ -169,7 +169,8 @@ ON CONFLICT DO NOTHING;
 INSERT INTO account_token_bindings(token_id,user_id,region,client_id,session_version,expires_at)
 SELECT sqlc.arg(token_id),s.user_id,s.region,sqlc.arg(client_id),s.session_version,sqlc.arg(expires_at)
 FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
-WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region);
+WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region)
+ AND s.session_version=sqlc.arg(session_version) AND u.status='active';
 
 -- name: GetCurrentAccountTokenBinding :one
 SELECT b.*,s.recovery_policy,s.business_protected
@@ -187,7 +188,37 @@ WHERE b.token_id=sqlc.arg(token_id) AND b.client_id=sqlc.arg(client_id) AND b.re
  AND b.expires_at>now() AND b.session_version=s.session_version
 ON CONFLICT(region,token_id) DO UPDATE SET owner_eligible=EXCLUDED.owner_eligible
 WHERE business_recovery_eligibility.user_id=EXCLUDED.user_id
- AND business_recovery_eligibility.client_id=EXCLUDED.client_id;
+ AND business_recovery_eligibility.client_id=EXCLUDED.client_id
+ AND business_recovery_eligibility.owner_eligible=EXCLUDED.owner_eligible;
 
 -- name: DeleteExpiredRecoveryState :execrows
 DELETE FROM recovery_attempt_budgets WHERE window_started_at < now() - sqlc.arg(retention)::interval;
+
+-- name: GetAccountSessionVersion :one
+SELECT COALESCE((SELECT s.session_version FROM account_security_state s
+                 WHERE s.user_id=u.id AND s.region=u.region), 1)::bigint
+FROM users u
+WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active';
+
+-- name: GetBusinessRecoveryReady :one
+SELECT EXISTS (
+ SELECT 1 FROM business_recovery_eligibility e
+ JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+ JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
+ JOIN users u ON u.id=s.user_id AND u.region=s.region AND u.status='active'
+ WHERE e.token_id=sqlc.arg(token_id) AND e.client_id=sqlc.arg(client_id) AND e.region=sqlc.arg(region)
+  AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now()
+  AND b.session_version=s.session_version AND s.business_protected
+  AND (
+   (s.recovery_policy='business_two_email' AND (SELECT count(*) FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.active AND c.verified_at IS NOT NULL)>=2)
+   OR EXISTS (SELECT 1 FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')
+   OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
+   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type IN ('totp','recovery_code','hardware_key'))
+  )
+);
+
+-- name: EnsureAccountSecurityState :exec
+INSERT INTO account_security_state (user_id, region, recovery_policy, policy_version, session_version, business_protected)
+SELECT u.id, u.region, 'email', 1, 1, false FROM users u
+WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active'
+ON CONFLICT(user_id) DO NOTHING;

@@ -99,6 +99,7 @@ func writeIntrospectResponse(w http.ResponseWriter, resp oidc.IntrospectResponse
 		apiResp.Iat = intPtr(int(resp.Iat))
 		apiResp.Jti = &resp.Jti
 		apiResp.TokenType = &resp.TokenType
+		apiResp.BusinessReady = resp.BusinessReady
 	}
 	_ = json.NewEncoder(w).Encode(apiResp)
 }

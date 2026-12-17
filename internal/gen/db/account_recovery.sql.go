@@ -34,14 +34,16 @@ INSERT INTO account_token_bindings(token_id,user_id,region,client_id,session_ver
 SELECT $1,s.user_id,s.region,$2,s.session_version,$3
 FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
 WHERE s.user_id=$4 AND s.region=$5
+ AND s.session_version=$6 AND u.status='active'
 `
 
 type BindAccountTokenParams struct {
-	TokenID   string             `json:"token_id"`
-	ClientID  string             `json:"client_id"`
-	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
-	UserID    pgtype.UUID        `json:"user_id"`
-	Region    string             `json:"region"`
+	TokenID        string             `json:"token_id"`
+	ClientID       string             `json:"client_id"`
+	ExpiresAt      pgtype.Timestamptz `json:"expires_at"`
+	UserID         pgtype.UUID        `json:"user_id"`
+	Region         string             `json:"region"`
+	SessionVersion int64              `json:"session_version"`
 }
 
 func (q *Queries) BindAccountToken(ctx context.Context, arg BindAccountTokenParams) (int64, error) {
@@ -51,6 +53,7 @@ func (q *Queries) BindAccountToken(ctx context.Context, arg BindAccountTokenPara
 		arg.ExpiresAt,
 		arg.UserID,
 		arg.Region,
+		arg.SessionVersion,
 	)
 	if err != nil {
 		return 0, err
@@ -280,6 +283,23 @@ func (q *Queries) DeleteExpiredRecoveryState(ctx context.Context, retention pgty
 	return result.RowsAffected(), nil
 }
 
+const ensureAccountSecurityState = `-- name: EnsureAccountSecurityState :exec
+INSERT INTO account_security_state (user_id, region, recovery_policy, policy_version, session_version, business_protected)
+SELECT u.id, u.region, 'email', 1, 1, false FROM users u
+WHERE u.id=$1 AND u.region=$2 AND u.status='active'
+ON CONFLICT(user_id) DO NOTHING
+`
+
+type EnsureAccountSecurityStateParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) EnsureAccountSecurityState(ctx context.Context, arg EnsureAccountSecurityStateParams) error {
+	_, err := q.db.Exec(ctx, ensureAccountSecurityState, arg.UserID, arg.Region)
+	return err
+}
+
 const getAccountSecurityState = `-- name: GetAccountSecurityState :one
 
 SELECT s.user_id, s.region, s.recovery_policy, s.policy_version, s.session_version, s.business_protected, s.updated_at FROM account_security_state s
@@ -307,6 +327,56 @@ func (q *Queries) GetAccountSecurityState(ctx context.Context, arg GetAccountSec
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const getAccountSessionVersion = `-- name: GetAccountSessionVersion :one
+SELECT COALESCE((SELECT s.session_version FROM account_security_state s
+                 WHERE s.user_id=u.id AND s.region=u.region), 1)::bigint
+FROM users u
+WHERE u.id=$1 AND u.region=$2 AND u.status='active'
+`
+
+type GetAccountSessionVersionParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) GetAccountSessionVersion(ctx context.Context, arg GetAccountSessionVersionParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getAccountSessionVersion, arg.UserID, arg.Region)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const getBusinessRecoveryReady = `-- name: GetBusinessRecoveryReady :one
+SELECT EXISTS (
+ SELECT 1 FROM business_recovery_eligibility e
+ JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+ JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
+ JOIN users u ON u.id=s.user_id AND u.region=s.region AND u.status='active'
+ WHERE e.token_id=$1 AND e.client_id=$2 AND e.region=$3
+  AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now()
+  AND b.session_version=s.session_version AND s.business_protected
+  AND (
+   (s.recovery_policy='business_two_email' AND (SELECT count(*) FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.active AND c.verified_at IS NOT NULL)>=2)
+   OR EXISTS (SELECT 1 FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')
+   OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
+   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type IN ('totp','recovery_code','hardware_key'))
+  )
+)
+`
+
+type GetBusinessRecoveryReadyParams struct {
+	TokenID  string `json:"token_id"`
+	ClientID string `json:"client_id"`
+	Region   string `json:"region"`
+}
+
+func (q *Queries) GetBusinessRecoveryReady(ctx context.Context, arg GetBusinessRecoveryReadyParams) (bool, error) {
+	row := q.db.QueryRow(ctx, getBusinessRecoveryReady, arg.TokenID, arg.ClientID, arg.Region)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const getCurrentAccountTokenBinding = `-- name: GetCurrentAccountTokenBinding :one
@@ -695,6 +765,7 @@ WHERE b.token_id=$2 AND b.client_id=$3 AND b.region=$4
 ON CONFLICT(region,token_id) DO UPDATE SET owner_eligible=EXCLUDED.owner_eligible
 WHERE business_recovery_eligibility.user_id=EXCLUDED.user_id
  AND business_recovery_eligibility.client_id=EXCLUDED.client_id
+ AND business_recovery_eligibility.owner_eligible=EXCLUDED.owner_eligible
 `
 
 type RecordBusinessRecoveryEligibilityParams struct {

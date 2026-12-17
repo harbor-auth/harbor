@@ -4,15 +4,16 @@ import "context"
 
 // IssueParams are the inputs to minting tokens for a successful code exchange.
 type IssueParams struct {
-	Issuer   string
-	Subject  string // PPID (docs/DESIGN.md §3.2)
-	ClientID string // becomes the token `aud`
-	Scope    string
-	GrantID  string   // exact canonical grant lifetime (access token only)
-	Nonce    string   // bound into the id_token later
-	AuthTime int64    // Unix timestamp when user authenticated (OIDC Core §2)
-	ACR      string   // authentication context class reference (OIDC Core §2)
-	AMR      []string // authentication methods references (OIDC Core §2)
+	Issuer         string
+	Subject        string // PPID (docs/DESIGN.md §3.2)
+	ClientID       string // becomes the token `aud`
+	Scope          string
+	GrantID        string   // exact canonical grant lifetime (access token only)
+	Nonce          string   // bound into the id_token later
+	AuthTime       int64    // Unix timestamp when user authenticated (OIDC Core §2)
+	ACR            string   // authentication context class reference (OIDC Core §2)
+	AMR            []string // authentication methods references (OIDC Core §2)
+	SessionVersion int64    // account-wide authentication version; zero for legacy/test issuers
 }
 
 // IssuedTokens is the result of a successful token issuance.
@@ -33,6 +34,10 @@ type IssuedTokens struct {
 	// user-scoped audit event (token.issued/token.refreshed). JWTIssuer.Issue
 	// does not set it; it may be "" when unavailable (e.g. stub resolver).
 	UserID string
+	// AccessTokenID is the signed access token's jti, used only for regional
+	// account-version binding before the token is returned to its caller.
+	AccessTokenID  string
+	SessionVersion int64
 }
 
 // TokenIssuer mints the access + ID tokens for a grant. Isolating it behind an

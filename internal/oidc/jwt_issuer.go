@@ -41,14 +41,14 @@ type idTokenClaims struct {
 
 // accessTokenClaims are the claims for an access token (RFC 9068 JWT profile).
 type accessTokenClaims struct {
-	GrantID  string `json:"grant_id"`
-	Issuer   string `json:"iss"`
-	Subject  string `json:"sub"`
-	Audience string `json:"aud"`
-	Expiry   int64  `json:"exp"`
-	IssuedAt int64  `json:"iat"`
-	Scope    string `json:"scope"`
-	JTI      string `json:"jti"`
+	GrantID        string `json:"grant_id"`
+	Issuer         string `json:"iss"`
+	Subject        string `json:"sub"`
+	Audience       string `json:"aud"`
+	Expiry         int64  `json:"exp"`
+	IssuedAt       int64  `json:"iat"`
+	Scope          string `json:"scope"`
+	JTI            string `json:"jti"`
 }
 
 // JWTIssuer implements [TokenIssuer] by minting asymmetrically signed JWTs.
@@ -124,25 +124,27 @@ func (j *JWTIssuer) Issue(ctx context.Context, p IssueParams) (IssuedTokens, err
 	}
 
 	accessToken, err := j.signJWT("at+JWT", accessTokenClaims{
-		GrantID:  p.GrantID,
-		Issuer:   p.Issuer,
-		Subject:  p.Subject,
-		Audience: p.ClientID,
-		Expiry:   now.Add(accessTokenTTLSeconds * time.Second).Unix(),
-		IssuedAt: now.Unix(),
-		Scope:    p.Scope,
-		JTI:      accessTokenJTI,
+		GrantID:        p.GrantID,
+		Issuer:         p.Issuer,
+		Subject:        p.Subject,
+		Audience:       p.ClientID,
+		Expiry:         now.Add(accessTokenTTLSeconds * time.Second).Unix(),
+		IssuedAt:       now.Unix(),
+		Scope:          p.Scope,
+		JTI:            accessTokenJTI,
 	})
 	if err != nil {
 		return IssuedTokens{}, fmt.Errorf("jwt: sign access token: %w", err)
 	}
 
 	return IssuedTokens{
-		AccessToken: accessToken,
-		IDToken:     idToken,
-		TokenType:   "Bearer",
-		ExpiresIn:   accessTokenTTLSeconds,
-		Scope:       p.Scope,
+		AccessToken:    accessToken,
+		IDToken:        idToken,
+		TokenType:      "Bearer",
+		ExpiresIn:      accessTokenTTLSeconds,
+		Scope:          p.Scope,
+		AccessTokenID:  accessTokenJTI,
+		SessionVersion: p.SessionVersion,
 	}, nil
 }
 

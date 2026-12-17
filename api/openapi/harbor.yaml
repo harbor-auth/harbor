@@ -392,6 +392,44 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OAuthError"
+  /business/recovery/eligibility:
+    post:
+      operationId: postBusinessRecoveryEligibility
+      summary: Record business recovery eligibility
+      description: >-
+        Authenticated confidential business-client assertion for a verified
+        access token. The assertion is bound to the token's current regional
+        account version and cannot change account recovery policy or grant
+        business access.
+      security:
+        - basicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: "#/components/schemas/BusinessRecoveryEligibilityRequest"
+      responses:
+        "204":
+          description: Eligibility recorded for the verified token.
+        "400":
+          description: Invalid or stale token request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthError"
+        "401":
+          description: Missing or invalid confidential-client credentials.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthError"
+        "503":
+          description: Regional account state is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthError"
   /end_session:
     get:
       operationId: getEndSession
@@ -1085,6 +1123,16 @@ components:
           enum:
             - access_token
             - refresh_token
+    BusinessRecoveryEligibilityRequest:
+      type: object
+      required: [token, owner_eligible]
+      properties:
+        token:
+          type: string
+          description: Verified business client's access token.
+        owner_eligible:
+          type: boolean
+          description: Server-side owner or confirmed onboarding result from the authenticated business client.
     IntrospectResponse:
       type: object
       description: >-
@@ -1115,6 +1163,11 @@ components:
           description: >-
             The client_id that the token was issued to. Only present when
             `active` is true.
+        business_ready:
+          type: boolean
+          description: >-
+            Whether an active business-client token has current owner eligibility,
+            enforced recovery protection, and a usable backup. No factor details are returned.
         exp:
           type: integer
           description: >-

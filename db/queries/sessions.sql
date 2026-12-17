@@ -51,7 +51,9 @@ UPDATE sessions
 SET revoked_at = now()
 WHERE id = $1
   AND revoked_at IS NULL
-  AND expires_at > now();
+  AND expires_at > now()
+  AND (NOT EXISTS (SELECT 1 FROM account_security_state state WHERE state.user_id=sessions.user_id AND state.region=sessions.region)
+       OR EXISTS (SELECT 1 FROM account_security_state state WHERE state.user_id=sessions.user_id AND state.region=sessions.region AND state.session_version=sessions.session_version));
 
 -- RevokeSessionsByUser revokes every active session for a user (e.g. "sign out
 -- everywhere", or a forced logout on credential change; DESIGN §9).
@@ -94,5 +96,8 @@ WHERE expires_at < now();
 -- theft (revoked row found) from expiry from a fully-valid row. The UNIQUE index
 -- added in migration 0004 guarantees at most one row per hash value.
 -- name: GetSessionByHash :one
-SELECT * FROM sessions
-WHERE refresh_token_hash = $1;
+SELECT sessions.* FROM sessions
+LEFT JOIN account_security_state state
+  ON state.user_id=sessions.user_id AND state.region=sessions.region
+WHERE sessions.refresh_token_hash = $1
+  AND (state.user_id IS NULL OR sessions.session_version = state.session_version);

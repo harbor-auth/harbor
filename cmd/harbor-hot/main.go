@@ -294,6 +294,7 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 	registry := clients.NewDBClientRegistry(q).WithLogger(logger)
 	codes := clients.NewRedisAuthCodeStore(redisClient, time.Minute)
 	grants := clients.NewDBGrantStore(q)
+	accountVersions := clients.NewDBAccountSessionVersions(q)
 	sessionStore := clients.NewDBSessionStoreWithPool(q, pool)
 	outbox := clients.NewDBRevocationOutbox(q, logger)
 	revokedStore := clients.NewDBRevokedJTIStore(q)
@@ -317,11 +318,11 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 	if err != nil {
 		return oidcapi.Config{}, hotGraph{}, err
 	}
-	svc, err := oidc.NewService(oidc.ServiceConfig{Issuer: issuer, Clients: registry, Codes: codes, Tokens: tokenIssuer, Sessions: resolver, SessionStore: sessionStore, Grants: grants, Revocations: codeFamilyRevoker{sessionStore}, Outbox: outbox, Logger: logger})
+	svc, err := oidc.NewService(oidc.ServiceConfig{Issuer: issuer, Clients: registry, Codes: codes, Tokens: tokenIssuer, Sessions: resolver, SessionStore: sessionStore, Grants: grants, AccountVersions: accountVersions, Revocations: codeFamilyRevoker{sessionStore}, Outbox: outbox, Logger: logger})
 	if err != nil {
 		return oidcapi.Config{}, hotGraph{}, fmt.Errorf("harbor-hot: build OIDC service: %w", err)
 	}
-	return oidcapi.Config{UserInfoSource: deps.identifiers, Issuer: issuer, SigningAlgorithm: signingAlgorithm(), Service: svc, Keys: signingKeys, Rotator: rotator, AuditRecorder: deps.auditRecorder, RevokedJTIStore: revokedStore, RevocationFilter: filter, RevocationPublisher: redisRevocationPublisher{redisClient}, RevokedJTIChecker: revokedJTIChecker{revokedStore}, LogoutVerifier: verifier, Grants: grants, Clients: registry, SessionRevoker: sessionStore}, hotGraph{
+	return oidcapi.Config{UserInfoSource: deps.identifiers, Issuer: issuer, SigningAlgorithm: signingAlgorithm(), Service: svc, Keys: signingKeys, Rotator: rotator, AuditRecorder: deps.auditRecorder, RevokedJTIStore: revokedStore, RevocationFilter: filter, RevocationPublisher: redisRevocationPublisher{redisClient}, RevokedJTIChecker: revokedJTIChecker{revokedStore}, AccountTokens: accountVersions, BusinessClientID: envString("BUSINESS_CLIENT_ID", ""), BusinessReadiness: accountVersions, BusinessEligibility: accountVersions, LogoutVerifier: verifier, Grants: grants, Clients: registry, SessionRevoker: sessionStore}, hotGraph{
 		secretLoader:  deps.secretLoader,
 		auditRecorder: deps.auditRecorder,
 		grantStore:    deps.grantStore,

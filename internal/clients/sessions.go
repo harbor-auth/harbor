@@ -318,10 +318,11 @@ func rowToRefreshSession(row db.Session) oidc.RefreshSession {
 		GrantID:  nullableUUIDToString(row.GrantID),
 		Scopes:   row.Scopes,
 		AuthTime: row.AuthTime, ACR: row.Acr, AMR: row.Amr,
-		DeviceLabel: label,
-		TokenHash:   row.RefreshTokenHash,
-		ExpiresAt:   expiresAt,
-		RevokedAt:   revokedAt,
+		SessionVersion: row.SessionVersion,
+		DeviceLabel:    label,
+		TokenHash:      row.RefreshTokenHash,
+		ExpiresAt:      expiresAt,
+		RevokedAt:      revokedAt,
 	}
 }
 

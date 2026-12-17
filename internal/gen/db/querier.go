@@ -206,6 +206,7 @@ type Querier interface {
 	// Enqueue a revocation signal for durable delivery. Called by signalRefreshReuse
 	// and signalCodeReuse after (or instead of) the inline best-effort attempt.
 	EnqueueRevocation(ctx context.Context, arg EnqueueRevocationParams) (RevocationOutbox, error)
+	EnsureAccountSecurityState(ctx context.Context, arg EnsureAccountSecurityStateParams) error
 	// Crypto-shreds a user account by atomically overwriting dek_wrapped with
 	// an empty byte slice and setting status=erased in a single UPDATE.
 	// This destroys the per-user DEK so all envelope-encrypted PII (audit
@@ -232,6 +233,7 @@ type Querier interface {
 	// Recovery persistence. Every user lookup is constrained by home region; missing
 	// account_security_state bindings intentionally return no row.
 	GetAccountSecurityState(ctx context.Context, arg GetAccountSecurityStateParams) (AccountSecurityState, error)
+	GetAccountSessionVersion(ctx context.Context, arg GetAccountSessionVersionParams) (int64, error)
 	// Region-pinned lookup by relay_token for active addresses only. Used by the
 	// inbound MTA to reject mail to deactivated addresses (hard-bounce kill switch).
 	GetActiveRelayAddressByToken(ctx context.Context, relayToken string) (RelayAddress, error)
@@ -249,6 +251,7 @@ type Querier interface {
 	// The partial unique index idx_signing_keys_one_active guarantees at most one.
 	GetActiveSigningKey(ctx context.Context) (SigningKey, error)
 	GetBYODomainByName(ctx context.Context, arg GetBYODomainByNameParams) (ByoDomain, error)
+	GetBusinessRecoveryReady(ctx context.Context, arg GetBusinessRecoveryReadyParams) (bool, error)
 	// Returns the namespace row regardless of deleted_at — the caller decides
 	// whether a soft-deleted row should be treated as not-found (mirrors the
 	// sessions store's "let the caller interpret lifecycle state" pattern).

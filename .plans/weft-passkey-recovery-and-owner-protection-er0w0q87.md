@@ -283,3 +283,11 @@ using their original keys before enabling recovery. These are rollout
 checks separate from implementation acceptance.
 
 [OpenSpec recovery contract](../../openspec/changes/passkey-recovery-and-owner-protection-er0w0q87/specs/core/spec.md)
+
+## Task 1: Enforce session versions and expose authenticated business contract
+
+1. Trace session-version storage and current OIDC code/challenge/refresh validation.
+2. Bind authorization codes and access tokens to the shared regional account version; reject stale code and refresh use.
+3. Add authenticated business recovery eligibility and business readiness to introspection.
+4. Update OpenAPI and focused tests, including client isolation and fail-closed state.
+5. Run relevant Go tests and repository gates, then commit and push.
