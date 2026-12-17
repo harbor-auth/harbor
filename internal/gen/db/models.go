@@ -245,6 +245,7 @@ type RecoveryRequest struct {
 	CompletedAt            pgtype.Timestamptz `json:"completed_at"`
 	CanceledAt             pgtype.Timestamptz `json:"canceled_at"`
 	RegistrationSessionKey *string            `json:"registration_session_key"`
+	DeliveryMode           string             `json:"delivery_mode"`
 }
 
 type RecoveryRequestContact struct {

@@ -45,7 +45,7 @@ type RecoveryProof struct {
 // must fail closed on region, policy, account or storage errors and must not
 // disclose whether an account or recovery method exists.
 type RecoveryProtocol interface {
-	Start(ctx context.Context, region, browserHash, accountEmail, recoveryEmail string) error
+	Start(ctx context.Context, region, browserHash, accountEmail, recoveryEmail, deliveryMode string) error
 	Status(ctx context.Context, region, browserHash string) (RecoveryPublicStatus, error)
 	ConfirmCancellation(ctx context.Context, region, confirmationToken string) error
 	VerifyProofs(ctx context.Context, region, browserHash string, proof RecoveryProofSubmission) error
@@ -56,6 +56,7 @@ type RecoveryProtocol interface {
 type recoveryStartRequest struct {
 	Email         string `json:"email"`
 	RecoveryEmail string `json:"recovery_email,omitempty"`
+	DeliveryMode  string `json:"delivery_mode,omitempty"`
 }
 
 type recoveryCancelRequest struct {
@@ -105,7 +106,11 @@ func (s *Server) PostRecoveryStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := recoveryBrowserHash(secret)
-	if err := s.recoveryProtocol.Start(r.Context(), s.recoveryRegion(r), hash, strings.TrimSpace(req.Email), strings.TrimSpace(req.RecoveryEmail)); err != nil {
+	if req.DeliveryMode != "" && req.DeliveryMode != "delayed_email" && req.DeliveryMode != "immediate_mixed" && req.DeliveryMode != "immediate_local" {
+		s.writeError(w, http.StatusBadRequest, "invalid_request", "invalid recovery option")
+		return
+	}
+	if err := s.recoveryProtocol.Start(r.Context(), s.recoveryRegion(r), hash, strings.TrimSpace(req.Email), strings.TrimSpace(req.RecoveryEmail), req.DeliveryMode); err != nil {
 		s.logger.WarnContext(r.Context(), "mgmtapi: recovery start unavailable")
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery could not be started")
 		return

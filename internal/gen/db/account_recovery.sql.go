@@ -382,17 +382,18 @@ func (q *Queries) CreateRecoveryContact(ctx context.Context, arg CreateRecoveryC
 }
 
 const createRecoveryRequest = `-- name: CreateRecoveryRequest :one
-INSERT INTO recovery_requests(id,user_id,region,browser_cookie_hash,policy_version,state,expires_at)
-SELECT $1, u.id, u.region, $2, s.policy_version, 'pending', $3
+INSERT INTO recovery_requests(id,user_id,region,browser_cookie_hash,policy_version,state,expires_at,delivery_mode)
+SELECT $1, u.id, u.region, $2, s.policy_version, 'pending', $3, $4
 FROM users u JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
-WHERE u.id=$4 AND u.region=$5 AND u.status='active'
-RETURNING id, user_id, region, browser_cookie_hash, policy_version, state, started_at, expires_at, verified_at, registration_expires_at, completed_at, canceled_at, registration_session_key
+WHERE u.id=$5 AND u.region=$6 AND u.status='active'
+RETURNING id, user_id, region, browser_cookie_hash, policy_version, state, started_at, expires_at, verified_at, registration_expires_at, completed_at, canceled_at, registration_session_key, delivery_mode
 `
 
 type CreateRecoveryRequestParams struct {
 	ID                pgtype.UUID        `json:"id"`
 	BrowserCookieHash []byte             `json:"browser_cookie_hash"`
 	ExpiresAt         pgtype.Timestamptz `json:"expires_at"`
+	DeliveryMode      string             `json:"delivery_mode"`
 	UserID            pgtype.UUID        `json:"user_id"`
 	Region            string             `json:"region"`
 }
@@ -402,6 +403,7 @@ func (q *Queries) CreateRecoveryRequest(ctx context.Context, arg CreateRecoveryR
 		arg.ID,
 		arg.BrowserCookieHash,
 		arg.ExpiresAt,
+		arg.DeliveryMode,
 		arg.UserID,
 		arg.Region,
 	)
@@ -420,6 +422,7 @@ func (q *Queries) CreateRecoveryRequest(ctx context.Context, arg CreateRecoveryR
 		&i.CompletedAt,
 		&i.CanceledAt,
 		&i.RegistrationSessionKey,
+		&i.DeliveryMode,
 	)
 	return i, err
 }
@@ -797,7 +800,7 @@ func (q *Queries) GetPendingRecoveryContact(ctx context.Context, arg GetPendingR
 }
 
 const getRecoveryRequestForBrowser = `-- name: GetRecoveryRequestForBrowser :one
-SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at, r.registration_session_key FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at, r.registration_session_key, r.delivery_mode FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
 WHERE r.id=$1 AND r.region=$2 AND r.browser_cookie_hash=$3 AND r.expires_at>now()
  AND r.state IN ('pending','verified')
 `
@@ -825,12 +828,13 @@ func (q *Queries) GetRecoveryRequestForBrowser(ctx context.Context, arg GetRecov
 		&i.CompletedAt,
 		&i.CanceledAt,
 		&i.RegistrationSessionKey,
+		&i.DeliveryMode,
 	)
 	return i, err
 }
 
 const getRecoveryRequestForCodeMail = `-- name: GetRecoveryRequestForCodeMail :one
-SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at, r.registration_session_key FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at, r.registration_session_key, r.delivery_mode FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
 WHERE r.id=$1 AND r.region=$2 AND r.state='pending' AND r.expires_at>now()
  AND r.policy_version=(SELECT s.policy_version FROM account_security_state s WHERE s.user_id=r.user_id AND s.region=r.region)
 `
@@ -857,6 +861,7 @@ func (q *Queries) GetRecoveryRequestForCodeMail(ctx context.Context, arg GetReco
 		&i.CompletedAt,
 		&i.CanceledAt,
 		&i.RegistrationSessionKey,
+		&i.DeliveryMode,
 	)
 	return i, err
 }
@@ -1042,7 +1047,7 @@ func (q *Queries) LockRecoveryAccount(ctx context.Context, arg LockRecoveryAccou
 }
 
 const lockRecoveryRequest = `-- name: LockRecoveryRequest :one
-SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at, r.registration_session_key FROM recovery_requests r
+SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at, r.registration_session_key, r.delivery_mode FROM recovery_requests r
 JOIN users u ON u.id=r.user_id AND u.region=r.region
 WHERE r.id=$1 AND r.region=$2 FOR UPDATE OF r
 `
@@ -1069,6 +1074,7 @@ func (q *Queries) LockRecoveryRequest(ctx context.Context, arg LockRecoveryReque
 		&i.CompletedAt,
 		&i.CanceledAt,
 		&i.RegistrationSessionKey,
+		&i.DeliveryMode,
 	)
 	return i, err
 }
@@ -1190,15 +1196,10 @@ JOIN account_security_state s ON s.user_id=r.user_id AND s.region=r.region
 JOIN recovery_request_contacts rc ON rc.request_id=r.id AND rc.user_id=r.user_id AND rc.region=r.region
 WHERE r.region=$1 AND r.state='pending' AND r.expires_at>now()
  AND r.policy_version=(SELECT s.policy_version FROM account_security_state s WHERE s.user_id=r.user_id AND s.region=r.region)
- AND NOT EXISTS (SELECT 1 FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region AND x.alert_accepted_at IS NULL)
- AND (
-  (SELECT max(x.alert_accepted_at) FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region) <= now()-interval '15 minutes'
-  OR (s.recovery_policy='business_two_email' AND (
-   EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=r.user_id AND c.used_at IS NULL)
-   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=r.user_id AND f.region=r.region AND f.type='totp' AND NOT f.used)
-   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=r.user_id AND f.region=r.region AND f.type='recovery_code' AND NOT f.used)
-  ))
- )
+ AND NOT EXISTS (SELECT 1 FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region AND x.code_required AND x.alert_accepted_at IS NULL)
+ AND ((r.delivery_mode='delayed_email' AND
+       (SELECT max(x.alert_accepted_at) FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region AND x.code_required) <= now()-interval '15 minutes')
+      OR r.delivery_mode IN ('immediate_mixed', 'immediate_local'))
  AND rc.code_required AND rc.code_verifier IS NULL
 `
 
@@ -1209,11 +1210,9 @@ type QueueDueRecoveryCodesRow struct {
 	Region    string      `json:"region"`
 }
 
-// Only queue delayed codes after ALL required alerts have been accepted; the
-// deadline is measured from the latest acceptance timestamp. Business owners
-// with an active app or unused saved code also receive codes for a mixed proof
-// as soon as both alerts are accepted; VerifyRecoveryProofs still holds a
-// two-email proof until the full window expires.
+// Delayed requests release every required email code after all required
+// alerts have been accepted and the hold has elapsed. Immediate mixed requests
+// release only the selected email proof as soon as its alert is accepted.
 func (q *Queries) QueueDueRecoveryCodes(ctx context.Context, region string) ([]QueueDueRecoveryCodesRow, error) {
 	rows, err := q.db.Query(ctx, queueDueRecoveryCodes, region)
 	if err != nil {

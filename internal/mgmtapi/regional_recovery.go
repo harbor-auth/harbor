@@ -100,7 +100,7 @@ func (p *RegionalRecoveryProtocol) WithRecoveryRegistration(service RecoveryRegi
 
 var _ RecoveryProtocol = (*RegionalRecoveryProtocol)(nil)
 
-func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHash, accountEmail, recoveryEmail string) error {
+func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHash, accountEmail, recoveryEmail, requestedMode string) error {
 	if region != p.region || browserHash == "" || p.cancelURL == "" {
 		return errRecoveryOperationUnavailable
 	}
@@ -141,6 +141,15 @@ func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHas
 	if err != nil {
 		return err
 	}
+	mode := "delayed_email"
+	switch {
+	case state.RecoveryPolicy == "protected" && requestedMode == "immediate_local":
+		mode = "immediate_local"
+	case state.RecoveryPolicy == "protected":
+		mode = "immediate_mixed"
+	case state.RecoveryPolicy == "business_two_email" && (requestedMode == "immediate_mixed" || requestedMode == "immediate_local"):
+		mode = requestedMode
+	}
 	contacts, err := q.ListActiveRecoveryContacts(ctx, db.ListActiveRecoveryContactsParams{UserID: uid, Region: region})
 	if err != nil {
 		return err
@@ -180,7 +189,7 @@ func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHas
 	}
 	_, err = q.CreateRecoveryRequest(ctx, db.CreateRecoveryRequestParams{
 		ID: pgtype.UUID{Bytes: requestID, Valid: true}, BrowserCookieHash: []byte(browserHash),
-		ExpiresAt: expires, UserID: uid, Region: region,
+		ExpiresAt: expires, UserID: uid, Region: region, DeliveryMode: mode,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -189,7 +198,10 @@ func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHas
 		return err
 	}
 	for _, contact := range alertContacts {
-		codeRequired := state.RecoveryPolicy == "business_two_email" || hmac.Equal(contact.AddressHash, selectedHash)
+		codeRequired := mode == "immediate_mixed" && hmac.Equal(contact.AddressHash, selectedHash) || mode == "delayed_email" && state.RecoveryPolicy != "business_two_email" && hmac.Equal(contact.AddressHash, selectedHash)
+		if mode == "delayed_email" && state.RecoveryPolicy == "business_two_email" {
+			codeRequired = true
+		}
 		rows, err := q.AddRecoveryRequestContact(ctx, db.AddRecoveryRequestContactParams{
 			CodeRequired: codeRequired, RequestID: pgtype.UUID{Bytes: requestID, Valid: true}, ContactID: contact.ID, Region: region,
 		})
@@ -373,11 +385,12 @@ func (p *RegionalRecoveryProtocol) VerifyProofs(ctx context.Context, region, bro
 	if len(contacts) == 0 || !proofPolicyAllows(state.RecoveryPolicy, submission.Proofs) {
 		return errRecoveryOperationUnavailable
 	}
-	needsEmailHold := state.RecoveryPolicy == "email" || state.RecoveryPolicy == "business_two_email" &&
-		len(submission.Proofs) == 2 && submission.Proofs[0].Method == "email" && submission.Proofs[1].Method == "email"
-	if needsEmailHold {
+	if request.DeliveryMode == "delayed_email" {
 		latestAlert := time.Time{}
 		for _, contact := range contacts {
+			if !contact.CodeRequired {
+				continue
+			}
 			if !contact.AlertAcceptedAt.Valid {
 				return errRecoveryOperationUnavailable
 			}

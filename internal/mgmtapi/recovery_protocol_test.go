@@ -12,6 +12,7 @@ import (
 type protocolFake struct {
 	startHash     string
 	startEmail    string
+	startMode     string
 	proof         RecoveryProofSubmission
 	proofHash     string
 	finishHash    string
@@ -19,8 +20,8 @@ type protocolFake struct {
 	cancelErr     error
 }
 
-func (f *protocolFake) Start(_ context.Context, _, hash, email, _ string) error {
-	f.startHash, f.startEmail = hash, email
+func (f *protocolFake) Start(_ context.Context, _, hash, email, _, mode string) error {
+	f.startHash, f.startEmail, f.startMode = hash, email, mode
 	return nil
 }
 func (f *protocolFake) Status(_ context.Context, _, _ string) (RecoveryPublicStatus, error) {
@@ -54,7 +55,7 @@ func TestPostRecoveryStartSetsHashedBrowserBinding(t *testing.T) {
 	flow := &protocolFake{}
 	s := newTestServer(nil).WithRecoveryProtocol(flow)
 	rec := httptest.NewRecorder()
-	s.PostRecoveryStart(rec, recoveryMutationRequest(http.MethodPost, "/recovery/start", `{"email":"person@example.com"}`))
+	s.PostRecoveryStart(rec, recoveryMutationRequest(http.MethodPost, "/recovery/start", `{"email":"person@example.com","delivery_mode":"immediate_mixed"}`))
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -67,6 +68,9 @@ func TestPostRecoveryStartSetsHashedBrowserBinding(t *testing.T) {
 	}
 	if flow.startEmail != "person@example.com" {
 		t.Fatalf("start email=%q", flow.startEmail)
+	}
+	if flow.startMode != "immediate_mixed" {
+		t.Fatalf("start mode=%q", flow.startMode)
 	}
 	if strings.Contains(rec.Body.String(), "person@example.com") {
 		t.Fatalf("start response disclosed account identifier: %s", rec.Body.String())

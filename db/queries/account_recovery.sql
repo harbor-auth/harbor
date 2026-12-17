@@ -21,8 +21,8 @@ FROM users u WHERE s.user_id = $1 AND s.region = $2 AND u.id = s.user_id AND u.r
 RETURNING s.session_version;
 
 -- name: CreateRecoveryRequest :one
-INSERT INTO recovery_requests(id,user_id,region,browser_cookie_hash,policy_version,state,expires_at)
-SELECT sqlc.arg(id), u.id, u.region, sqlc.arg(browser_cookie_hash), s.policy_version, 'pending', sqlc.arg(expires_at)
+INSERT INTO recovery_requests(id,user_id,region,browser_cookie_hash,policy_version,state,expires_at,delivery_mode)
+SELECT sqlc.arg(id), u.id, u.region, sqlc.arg(browser_cookie_hash), s.policy_version, 'pending', sqlc.arg(expires_at), sqlc.arg(delivery_mode)
 FROM users u JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
 WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active'
 RETURNING *;
@@ -158,11 +158,9 @@ WHERE rc.request_id=sqlc.arg(request_id) AND rc.contact_id=sqlc.arg(contact_id)
  AND rc.user_id=r.user_id AND rc.region=r.region AND rc.region=sqlc.arg(region)
  AND r.state='pending' AND r.expires_at>now() AND rc.alert_accepted_at IS NULL;
 
--- Only queue delayed codes after ALL required alerts have been accepted; the
--- deadline is measured from the latest acceptance timestamp. Business owners
--- with an active app or unused saved code also receive codes for a mixed proof
--- as soon as both alerts are accepted; VerifyRecoveryProofs still holds a
--- two-email proof until the full window expires.
+-- Delayed requests release every required email code after all required
+-- alerts have been accepted and the hold has elapsed. Immediate mixed requests
+-- release only the selected email proof as soon as its alert is accepted.
 -- name: QueueDueRecoveryCodes :many
 SELECT r.id AS request_id, rc.contact_id, rc.user_id, rc.region
 FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
@@ -170,15 +168,10 @@ JOIN account_security_state s ON s.user_id=r.user_id AND s.region=r.region
 JOIN recovery_request_contacts rc ON rc.request_id=r.id AND rc.user_id=r.user_id AND rc.region=r.region
 WHERE r.region=sqlc.arg(region) AND r.state='pending' AND r.expires_at>now()
  AND r.policy_version=(SELECT s.policy_version FROM account_security_state s WHERE s.user_id=r.user_id AND s.region=r.region)
- AND NOT EXISTS (SELECT 1 FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region AND x.alert_accepted_at IS NULL)
- AND (
-  (SELECT max(x.alert_accepted_at) FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region) <= now()-interval '15 minutes'
-  OR (s.recovery_policy='business_two_email' AND (
-   EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=r.user_id AND c.used_at IS NULL)
-   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=r.user_id AND f.region=r.region AND f.type='totp' AND NOT f.used)
-   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=r.user_id AND f.region=r.region AND f.type='recovery_code' AND NOT f.used)
-  ))
- )
+ AND NOT EXISTS (SELECT 1 FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region AND x.code_required AND x.alert_accepted_at IS NULL)
+ AND ((r.delivery_mode='delayed_email' AND
+       (SELECT max(x.alert_accepted_at) FROM recovery_request_contacts x WHERE x.request_id=r.id AND x.user_id=r.user_id AND x.region=r.region AND x.code_required) <= now()-interval '15 minutes')
+      OR r.delivery_mode IN ('immediate_mixed', 'immediate_local'))
  AND rc.code_required AND rc.code_verifier IS NULL;
 
 -- name: GetRecoveryRequestForCodeMail :one
