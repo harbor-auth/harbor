@@ -32,6 +32,26 @@ SELECT r.* FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=
 WHERE r.id=$1 AND r.region=$2 AND r.browser_cookie_hash=$3 AND r.expires_at>now()
  AND r.state IN ('pending','verified');
 
+-- name: GetLatestRecoveryRequestForBrowser :one
+SELECT r.state, r.expires_at,
+ (SELECT (max(rc.alert_accepted_at) + interval '15 minutes')::timestamptz
+    FROM recovery_request_contacts rc
+   WHERE rc.request_id=r.id AND rc.user_id=r.user_id AND rc.region=r.region) AS wait_until
+FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.region=sqlc.arg(region) AND r.browser_cookie_hash=sqlc.arg(browser_cookie_hash)
+ AND r.expires_at>now() AND r.state IN ('pending','verified')
+ORDER BY r.started_at DESC LIMIT 1;
+
+-- name: AddRecoveryRequestContact :execrows
+INSERT INTO recovery_request_contacts(request_id,user_id,region,contact_id)
+SELECT r.id,r.user_id,r.region,c.id
+FROM recovery_requests r
+JOIN recovery_contacts c ON c.user_id=r.user_id AND c.region=r.region
+JOIN users u ON u.id=r.user_id AND u.region=r.region
+WHERE r.id=sqlc.arg(request_id) AND r.region=sqlc.arg(region)
+ AND c.id=sqlc.arg(contact_id) AND c.active AND c.verified_at IS NOT NULL
+ AND r.state='pending' AND r.expires_at>now();
+
 -- name: LockRecoveryAccount :one
 SELECT s.* FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
 WHERE s.user_id=$1 AND s.region=$2 FOR UPDATE OF s;
