@@ -31,13 +31,15 @@ var errRecoveryOperationUnavailable = errors.New("mgmtapi: regional recovery ope
 // home-region database. The lookup key is the same stable key used by signup
 // to resolve a verified email identifier.
 type RegionalRecoveryProtocol struct {
-	pool         *pgxpool.Pool
-	region       string
-	lookupKey    []byte
-	totpProofs   RecoveryTOTPProofVerifier
-	cancelURL    string
-	registration RecoveryRegistrationService
-	replacer     RecoveryCredentialReplacer
+	pool                  *pgxpool.Pool
+	region                string
+	lookupKey             []byte
+	totpProofs            RecoveryTOTPProofVerifier
+	cancelURL             string
+	registration          RecoveryRegistrationService
+	replacer              RecoveryCredentialReplacer
+	settingsPasskeys      RecoverySettingsPasskeys
+	primaryContactEnsurer RecoveryPrimaryContactEnsurer
 }
 
 // RecoveryTOTPProofVerifier validates an enrolled recovery TOTP without
@@ -55,6 +57,15 @@ type RecoveryCredentialReplacer interface {
 	ReplaceCredentialsForRecoveryRequest(context.Context, []byte, string, string, string, gowebauthn.Credential) error
 }
 
+type RecoverySettingsPasskeys interface {
+	BeginLogin(context.Context, []byte) (*protocol.CredentialAssertion, string, error)
+	FinishLogin(context.Context, []byte, string, io.Reader) (*gowebauthn.Credential, bool, error)
+}
+
+type RecoveryPrimaryContactEnsurer interface {
+	EnsurePrimaryRecoveryContact(context.Context, string, string) error
+}
+
 func NewRegionalRecoveryProtocol(pool *pgxpool.Pool, region string, lookupKey []byte) (*RegionalRecoveryProtocol, error) {
 	if pool == nil || region == "" || len(lookupKey) != 32 {
 		return nil, errors.New("mgmtapi: regional recovery requires database, region, and 32-byte lookup key")
@@ -64,6 +75,16 @@ func NewRegionalRecoveryProtocol(pool *pgxpool.Pool, region string, lookupKey []
 
 func (p *RegionalRecoveryProtocol) WithRecoveryTOTPProofVerifier(verifier RecoveryTOTPProofVerifier) *RegionalRecoveryProtocol {
 	p.totpProofs = verifier
+	return p
+}
+
+func (p *RegionalRecoveryProtocol) WithOwnerSettingsPasskeys(passkeys RecoverySettingsPasskeys) *RegionalRecoveryProtocol {
+	p.settingsPasskeys = passkeys
+	return p
+}
+
+func (p *RegionalRecoveryProtocol) WithPrimaryContactEnsurer(ensurer RecoveryPrimaryContactEnsurer) *RegionalRecoveryProtocol {
+	p.primaryContactEnsurer = ensurer
 	return p
 }
 

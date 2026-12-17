@@ -11,6 +11,34 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const activatePendingRecoveryContact = `-- name: ActivatePendingRecoveryContact :execrows
+INSERT INTO recovery_contacts(id,user_id,region,address_hash,address_encrypted,verified_at,role)
+SELECT $1,p.user_id,p.region,p.address_hash,p.address_encrypted,now(),'backup'
+FROM pending_recovery_contacts p JOIN users u ON u.id=p.user_id AND u.region=p.region
+WHERE p.id=$2 AND p.user_id=$3 AND p.region=$4
+ AND p.expires_at>now() AND p.verified_at IS NOT NULL AND p.attempts<5
+`
+
+type ActivatePendingRecoveryContactParams struct {
+	ContactID pgtype.UUID `json:"contact_id"`
+	ID        pgtype.UUID `json:"id"`
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+}
+
+func (q *Queries) ActivatePendingRecoveryContact(ctx context.Context, arg ActivatePendingRecoveryContactParams) (int64, error) {
+	result, err := q.db.Exec(ctx, activatePendingRecoveryContact,
+		arg.ContactID,
+		arg.ID,
+		arg.UserID,
+		arg.Region,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const addRecoveryRequestContact = `-- name: AddRecoveryRequestContact :execrows
 INSERT INTO recovery_request_contacts(request_id,user_id,region,contact_id,code_required)
 SELECT r.id,r.user_id,r.region,c.id,$1
@@ -86,6 +114,24 @@ func (q *Queries) BindAccountToken(ctx context.Context, arg BindAccountTokenPara
 		arg.Region,
 		arg.SessionVersion,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const cancelPendingRecoveryForSettings = `-- name: CancelPendingRecoveryForSettings :execrows
+UPDATE recovery_requests SET state='canceled',canceled_at=now()
+WHERE user_id=$1 AND region=$2 AND state IN ('pending','verified')
+`
+
+type CancelPendingRecoveryForSettingsParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) CancelPendingRecoveryForSettings(ctx context.Context, arg CancelPendingRecoveryForSettingsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelPendingRecoveryForSettings, arg.UserID, arg.Region)
 	if err != nil {
 		return 0, err
 	}
@@ -192,6 +238,32 @@ func (q *Queries) ConsumeRecoveryEmailCode(ctx context.Context, arg ConsumeRecov
 	return result.RowsAffected(), nil
 }
 
+const consumeRecoverySettingsIntent = `-- name: ConsumeRecoverySettingsIntent :execrows
+UPDATE recovery_settings_intents SET consumed_at=now()
+WHERE id=$1 AND user_id=$2 AND region=$3
+ AND session_id=$4 AND expires_at>now() AND consumed_at IS NULL
+`
+
+type ConsumeRecoverySettingsIntentParams struct {
+	ID        pgtype.UUID `json:"id"`
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	SessionID string      `json:"session_id"`
+}
+
+func (q *Queries) ConsumeRecoverySettingsIntent(ctx context.Context, arg ConsumeRecoverySettingsIntentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeRecoverySettingsIntent,
+		arg.ID,
+		arg.UserID,
+		arg.Region,
+		arg.SessionID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const consumeRecoveryTOTPTimeStep = `-- name: ConsumeRecoveryTOTPTimeStep :execrows
 INSERT INTO recovery_totp_steps(user_id,region,factor_id,time_step)
 SELECT u.id,u.region,f.id,$1
@@ -219,6 +291,53 @@ func (q *Queries) ConsumeRecoveryTOTPTimeStep(ctx context.Context, arg ConsumeRe
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const createPendingRecoveryContact = `-- name: CreatePendingRecoveryContact :one
+INSERT INTO pending_recovery_contacts(id,user_id,region,address_hash,address_encrypted,code_verifier,expires_at)
+SELECT $1,u.id,u.region,$2,$3,$4,$5
+FROM users u JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
+WHERE u.id=$6 AND u.region=$7 AND u.status='active'
+ AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=u.id AND c.region=u.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
+ON CONFLICT(user_id,region) DO UPDATE SET id=EXCLUDED.id,address_hash=EXCLUDED.address_hash,address_encrypted=EXCLUDED.address_encrypted,
+ code_verifier=EXCLUDED.code_verifier,expires_at=EXCLUDED.expires_at,attempts=0,created_at=now()
+RETURNING id, user_id, region, address_hash, address_encrypted, code_verifier, expires_at, verified_at, attempts, created_at
+`
+
+type CreatePendingRecoveryContactParams struct {
+	ID               pgtype.UUID        `json:"id"`
+	AddressHash      []byte             `json:"address_hash"`
+	AddressEncrypted []byte             `json:"address_encrypted"`
+	CodeVerifier     []byte             `json:"code_verifier"`
+	ExpiresAt        pgtype.Timestamptz `json:"expires_at"`
+	UserID           pgtype.UUID        `json:"user_id"`
+	Region           string             `json:"region"`
+}
+
+func (q *Queries) CreatePendingRecoveryContact(ctx context.Context, arg CreatePendingRecoveryContactParams) (PendingRecoveryContact, error) {
+	row := q.db.QueryRow(ctx, createPendingRecoveryContact,
+		arg.ID,
+		arg.AddressHash,
+		arg.AddressEncrypted,
+		arg.CodeVerifier,
+		arg.ExpiresAt,
+		arg.UserID,
+		arg.Region,
+	)
+	var i PendingRecoveryContact
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Region,
+		&i.AddressHash,
+		&i.AddressEncrypted,
+		&i.CodeVerifier,
+		&i.ExpiresAt,
+		&i.VerifiedAt,
+		&i.Attempts,
+		&i.CreatedAt,
+	)
+	return i, err
 }
 
 const createRecoveryContact = `-- name: CreateRecoveryContact :one
@@ -267,7 +386,7 @@ INSERT INTO recovery_requests(id,user_id,region,browser_cookie_hash,policy_versi
 SELECT $1, u.id, u.region, $2, s.policy_version, 'pending', $3
 FROM users u JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
 WHERE u.id=$4 AND u.region=$5 AND u.status='active'
-RETURNING id, user_id, region, browser_cookie_hash, policy_version, state, started_at, expires_at, verified_at, registration_expires_at, completed_at, canceled_at
+RETURNING id, user_id, region, browser_cookie_hash, policy_version, state, started_at, expires_at, verified_at, registration_expires_at, completed_at, canceled_at, registration_session_key
 `
 
 type CreateRecoveryRequestParams struct {
@@ -300,8 +419,42 @@ func (q *Queries) CreateRecoveryRequest(ctx context.Context, arg CreateRecoveryR
 		&i.RegistrationExpiresAt,
 		&i.CompletedAt,
 		&i.CanceledAt,
+		&i.RegistrationSessionKey,
 	)
 	return i, err
+}
+
+const createRecoverySettingsIntent = `-- name: CreateRecoverySettingsIntent :exec
+INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,pending_contact_id,change_hash,owner_eligible,expires_at)
+SELECT $1,u.id,u.region,$2,$3,$4,$5,$6,$7
+FROM users u WHERE u.id=$8 AND u.region=$9 AND u.status='active'
+`
+
+type CreateRecoverySettingsIntentParams struct {
+	ID                  pgtype.UUID        `json:"id"`
+	SessionID           string             `json:"session_id"`
+	WebauthnSessionHash []byte             `json:"webauthn_session_hash"`
+	PendingContactID    pgtype.UUID        `json:"pending_contact_id"`
+	ChangeHash          []byte             `json:"change_hash"`
+	OwnerEligible       bool               `json:"owner_eligible"`
+	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
+	UserID              pgtype.UUID        `json:"user_id"`
+	Region              string             `json:"region"`
+}
+
+func (q *Queries) CreateRecoverySettingsIntent(ctx context.Context, arg CreateRecoverySettingsIntentParams) error {
+	_, err := q.db.Exec(ctx, createRecoverySettingsIntent,
+		arg.ID,
+		arg.SessionID,
+		arg.WebauthnSessionHash,
+		arg.PendingContactID,
+		arg.ChangeHash,
+		arg.OwnerEligible,
+		arg.ExpiresAt,
+		arg.UserID,
+		arg.Region,
+	)
+	return err
 }
 
 const deleteExpiredRecoveryState = `-- name: DeleteExpiredRecoveryState :execrows
@@ -316,10 +469,66 @@ func (q *Queries) DeleteExpiredRecoveryState(ctx context.Context, retention pgty
 	return result.RowsAffected(), nil
 }
 
+const deletePendingRecoveryContact = `-- name: DeletePendingRecoveryContact :execrows
+DELETE FROM pending_recovery_contacts p USING users u
+WHERE p.id=$1 AND p.user_id=$2 AND p.region=$3
+ AND p.expires_at>now() AND p.verified_at IS NOT NULL AND u.id=p.user_id AND u.region=p.region
+`
+
+type DeletePendingRecoveryContactParams struct {
+	ID     pgtype.UUID `json:"id"`
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) DeletePendingRecoveryContact(ctx context.Context, arg DeletePendingRecoveryContactParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deletePendingRecoveryContact, arg.ID, arg.UserID, arg.Region)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const enableBusinessTwoEmailRecovery = `-- name: EnableBusinessTwoEmailRecovery :execrows
+UPDATE account_security_state s SET recovery_policy='business_two_email',business_protected=true,
+ policy_version=policy_version+1,session_version=session_version+1,updated_at=now()
+FROM users u, recovery_settings_intents i
+WHERE s.user_id=$1 AND s.region=$2 AND u.id=s.user_id AND u.region=s.region
+ AND i.id=$3 AND i.user_id=s.user_id AND i.region=s.region AND i.session_id=$4
+ AND i.expires_at>now() AND i.consumed_at IS NULL AND i.owner_eligible
+ AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.address_hash=i.change_hash)
+ AND s.recovery_policy<>'business_two_email'
+ AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
+ AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.verified_at IS NOT NULL)
+ AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.address_hash=i.change_hash)
+ AND EXISTS (SELECT 1 FROM business_recovery_eligibility e JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version)
+`
+
+type EnableBusinessTwoEmailRecoveryParams struct {
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	IntentID  pgtype.UUID `json:"intent_id"`
+	SessionID string      `json:"session_id"`
+}
+
+func (q *Queries) EnableBusinessTwoEmailRecovery(ctx context.Context, arg EnableBusinessTwoEmailRecoveryParams) (int64, error) {
+	result, err := q.db.Exec(ctx, enableBusinessTwoEmailRecovery,
+		arg.UserID,
+		arg.Region,
+		arg.IntentID,
+		arg.SessionID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const ensureAccountSecurityState = `-- name: EnsureAccountSecurityState :exec
 INSERT INTO account_security_state (user_id, region, recovery_policy, policy_version, session_version, business_protected)
 SELECT u.id, u.region, 'email', 1, 1, false FROM users u
-WHERE u.id=$1 AND u.region=$2 AND u.status='active'
+WHERE u.id=$1 AND u.region=$2
 ON CONFLICT(user_id) DO NOTHING
 `
 
@@ -558,8 +767,37 @@ func (q *Queries) GetLatestRecoveryRequestForBrowser(ctx context.Context, arg Ge
 	return i, err
 }
 
+const getPendingRecoveryContact = `-- name: GetPendingRecoveryContact :one
+SELECT p.id, p.user_id, p.region, p.address_hash, p.address_encrypted, p.code_verifier, p.expires_at, p.verified_at, p.attempts, p.created_at FROM pending_recovery_contacts p JOIN users u ON u.id=p.user_id AND u.region=p.region
+WHERE p.id=$1 AND p.user_id=$2 AND p.region=$3 AND p.expires_at>now() AND p.attempts<5
+`
+
+type GetPendingRecoveryContactParams struct {
+	ID     pgtype.UUID `json:"id"`
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) GetPendingRecoveryContact(ctx context.Context, arg GetPendingRecoveryContactParams) (PendingRecoveryContact, error) {
+	row := q.db.QueryRow(ctx, getPendingRecoveryContact, arg.ID, arg.UserID, arg.Region)
+	var i PendingRecoveryContact
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Region,
+		&i.AddressHash,
+		&i.AddressEncrypted,
+		&i.CodeVerifier,
+		&i.ExpiresAt,
+		&i.VerifiedAt,
+		&i.Attempts,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getRecoveryRequestForBrowser = `-- name: GetRecoveryRequestForBrowser :one
-SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at, r.registration_session_key FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
 WHERE r.id=$1 AND r.region=$2 AND r.browser_cookie_hash=$3 AND r.expires_at>now()
  AND r.state IN ('pending','verified')
 `
@@ -586,12 +824,13 @@ func (q *Queries) GetRecoveryRequestForBrowser(ctx context.Context, arg GetRecov
 		&i.RegistrationExpiresAt,
 		&i.CompletedAt,
 		&i.CanceledAt,
+		&i.RegistrationSessionKey,
 	)
 	return i, err
 }
 
 const getRecoveryRequestForCodeMail = `-- name: GetRecoveryRequestForCodeMail :one
-SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
+SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at, r.registration_session_key FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
 WHERE r.id=$1 AND r.region=$2 AND r.state='pending' AND r.expires_at>now()
  AND r.policy_version=(SELECT s.policy_version FROM account_security_state s WHERE s.user_id=r.user_id AND s.region=r.region)
 `
@@ -617,8 +856,57 @@ func (q *Queries) GetRecoveryRequestForCodeMail(ctx context.Context, arg GetReco
 		&i.RegistrationExpiresAt,
 		&i.CompletedAt,
 		&i.CanceledAt,
+		&i.RegistrationSessionKey,
 	)
 	return i, err
+}
+
+const incrementPendingRecoveryContactAttempt = `-- name: IncrementPendingRecoveryContactAttempt :execrows
+UPDATE pending_recovery_contacts p SET attempts=attempts+1
+FROM users u WHERE p.id=$1 AND p.user_id=$2 AND p.region=$3
+ AND p.expires_at>now() AND p.attempts<5 AND u.id=p.user_id AND u.region=p.region
+`
+
+type IncrementPendingRecoveryContactAttemptParams struct {
+	ID     pgtype.UUID `json:"id"`
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) IncrementPendingRecoveryContactAttempt(ctx context.Context, arg IncrementPendingRecoveryContactAttemptParams) (int64, error) {
+	result, err := q.db.Exec(ctx, incrementPendingRecoveryContactAttempt, arg.ID, arg.UserID, arg.Region)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const insertRecoverySettingsMail = `-- name: InsertRecoverySettingsMail :execrows
+INSERT INTO recovery_mail_deliveries(id,user_id,region,message_kind,idempotency_key,payload_encrypted)
+SELECT $1,u.id,u.region,'settings_verification',$2,$3
+FROM users u WHERE u.id=$4 AND u.region=$5 AND u.status='active'
+`
+
+type InsertRecoverySettingsMailParams struct {
+	ID               pgtype.UUID `json:"id"`
+	IdempotencyKey   string      `json:"idempotency_key"`
+	PayloadEncrypted []byte      `json:"payload_encrypted"`
+	UserID           pgtype.UUID `json:"user_id"`
+	Region           string      `json:"region"`
+}
+
+func (q *Queries) InsertRecoverySettingsMail(ctx context.Context, arg InsertRecoverySettingsMailParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertRecoverySettingsMail,
+		arg.ID,
+		arg.IdempotencyKey,
+		arg.PayloadEncrypted,
+		arg.UserID,
+		arg.Region,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const listActiveRecoveryContacts = `-- name: ListActiveRecoveryContacts :many
@@ -754,7 +1042,7 @@ func (q *Queries) LockRecoveryAccount(ctx context.Context, arg LockRecoveryAccou
 }
 
 const lockRecoveryRequest = `-- name: LockRecoveryRequest :one
-SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at FROM recovery_requests r
+SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at, r.registration_session_key FROM recovery_requests r
 JOIN users u ON u.id=r.user_id AND u.region=r.region
 WHERE r.id=$1 AND r.region=$2 FOR UPDATE OF r
 `
@@ -780,6 +1068,44 @@ func (q *Queries) LockRecoveryRequest(ctx context.Context, arg LockRecoveryReque
 		&i.RegistrationExpiresAt,
 		&i.CompletedAt,
 		&i.CanceledAt,
+		&i.RegistrationSessionKey,
+	)
+	return i, err
+}
+
+const lockRecoverySettingsIntent = `-- name: LockRecoverySettingsIntent :one
+SELECT i.id, i.user_id, i.region, i.session_id, i.webauthn_session_hash, i.pending_contact_id, i.change_hash, i.owner_eligible, i.expires_at, i.consumed_at, i.created_at FROM recovery_settings_intents i JOIN users u ON u.id=i.user_id AND u.region=i.region
+WHERE i.id=$1 AND i.user_id=$2 AND i.region=$3
+ AND i.session_id=$4 AND i.expires_at>now() AND i.consumed_at IS NULL FOR UPDATE OF i
+`
+
+type LockRecoverySettingsIntentParams struct {
+	ID        pgtype.UUID `json:"id"`
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	SessionID string      `json:"session_id"`
+}
+
+func (q *Queries) LockRecoverySettingsIntent(ctx context.Context, arg LockRecoverySettingsIntentParams) (RecoverySettingsIntent, error) {
+	row := q.db.QueryRow(ctx, lockRecoverySettingsIntent,
+		arg.ID,
+		arg.UserID,
+		arg.Region,
+		arg.SessionID,
+	)
+	var i RecoverySettingsIntent
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Region,
+		&i.SessionID,
+		&i.WebauthnSessionHash,
+		&i.PendingContactID,
+		&i.ChangeHash,
+		&i.OwnerEligible,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -1159,4 +1485,31 @@ func (q *Queries) UpsertRecoveryAttemptBudget(ctx context.Context, arg UpsertRec
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const verifyPendingRecoveryContact = `-- name: VerifyPendingRecoveryContact :execrows
+UPDATE pending_recovery_contacts p SET verified_at=now()
+FROM users u WHERE p.id=$1 AND p.user_id=$2 AND p.region=$3
+ AND p.expires_at>now() AND p.attempts<5 AND p.verified_at IS NULL AND p.code_verifier=$4
+ AND u.id=p.user_id AND u.region=p.region
+`
+
+type VerifyPendingRecoveryContactParams struct {
+	ID           pgtype.UUID `json:"id"`
+	UserID       pgtype.UUID `json:"user_id"`
+	Region       string      `json:"region"`
+	CodeVerifier []byte      `json:"code_verifier"`
+}
+
+func (q *Queries) VerifyPendingRecoveryContact(ctx context.Context, arg VerifyPendingRecoveryContactParams) (int64, error) {
+	result, err := q.db.Exec(ctx, verifyPendingRecoveryContact,
+		arg.ID,
+		arg.UserID,
+		arg.Region,
+		arg.CodeVerifier,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

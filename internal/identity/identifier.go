@@ -14,6 +14,9 @@ type IdentifierRecord struct {
 	Kind           string
 	LookupHash     []byte
 	EncryptedValue []byte
+	// VerifiedValue is short-lived plaintext passed only into the atomic signup
+	// persister so it can seal the recovery contact with the regional mail key.
+	VerifiedValue string
 }
 
 type IdentifiedUserPersister interface {
@@ -43,7 +46,7 @@ func (e *Enroller) EnrollIdentified(ctx context.Context, reg, kind, value string
 	if err != nil {
 		return EnrollResult{}, err
 	}
-	if err := persist.PersistIdentifiedUser(ctx, rec, IdentifierRecord{kind, lookup, sealed}); err != nil {
+	if err := persist.PersistIdentifiedUser(ctx, rec, IdentifierRecord{Kind: kind, LookupHash: lookup, EncryptedValue: sealed, VerifiedValue: value}); err != nil {
 		return EnrollResult{}, fmt.Errorf("identity: persist identified user: %w", err)
 	}
 	return EnrollResult{UserID: rec.ID, Region: rec.Region}, nil

@@ -11,11 +11,13 @@ import (
 )
 
 type Querier interface {
+	ActivatePendingRecoveryContact(ctx context.Context, arg ActivatePendingRecoveryContactParams) (int64, error)
 	AddRecoveryRequestContact(ctx context.Context, arg AddRecoveryRequestContactParams) (int64, error)
 	AdvanceAccountSessionVersion(ctx context.Context, arg AdvanceAccountSessionVersionParams) (int64, error)
 	ApplyCloudClientMutation(ctx context.Context, arg ApplyCloudClientMutationParams) ([]byte, error)
 	ApplyCloudClientOperation(ctx context.Context, arg ApplyCloudClientOperationParams) ([]byte, error)
 	BindAccountToken(ctx context.Context, arg BindAccountTokenParams) (int64, error)
+	CancelPendingRecoveryForSettings(ctx context.Context, arg CancelPendingRecoveryForSettingsParams) (int64, error)
 	CancelRecoveryRequest(ctx context.Context, arg CancelRecoveryRequestParams) (int64, error)
 	// Claim is safe across worker replicas. The worker must acknowledge only after
 	// the mail provider accepts the message; failures release it with backoff.
@@ -25,6 +27,7 @@ type Querier interface {
 	// This is the core fail-closed operation: a code can only be consumed once.
 	ConsumeRecoveryCode(ctx context.Context, id pgtype.UUID) (RecoveryCode, error)
 	ConsumeRecoveryEmailCode(ctx context.Context, arg ConsumeRecoveryEmailCodeParams) (int64, error)
+	ConsumeRecoverySettingsIntent(ctx context.Context, arg ConsumeRecoverySettingsIntentParams) (int64, error)
 	ConsumeRecoveryTOTPTimeStep(ctx context.Context, arg ConsumeRecoveryTOTPTimeStepParams) (int64, error)
 	// Count pending revocations (for monitoring/alerting).
 	CountPendingRevocations(ctx context.Context) (int64, error)
@@ -138,8 +141,10 @@ type Querier interface {
 	// liveness on every authentication, so even an orphan that somehow existed
 	// could never reach /token.
 	CreateNamespacedClient(ctx context.Context, arg CreateNamespacedClientParams) (RelyingParty, error)
+	CreatePendingRecoveryContact(ctx context.Context, arg CreatePendingRecoveryContactParams) (PendingRecoveryContact, error)
 	CreateRecoveryContact(ctx context.Context, arg CreateRecoveryContactParams) (RecoveryContact, error)
 	CreateRecoveryRequest(ctx context.Context, arg CreateRecoveryRequestParams) (RecoveryRequest, error)
+	CreateRecoverySettingsIntent(ctx context.Context, arg CreateRecoverySettingsIntentParams) error
 	// CreateRegisteredClient inserts a dynamically-registered client (RFC 7591).
 	// Includes all new columns from migration 0012 for dynamic registration.
 	CreateRegisteredClient(ctx context.Context, arg CreateRegisteredClientParams) (RelyingParty, error)
@@ -191,6 +196,7 @@ type Querier interface {
 	// future namespace id reuse can never resolve through a stale mapping.
 	DeleteFederatedIdentitiesByNamespace(ctx context.Context, namespaceID string) error
 	DeleteMFAFactor(ctx context.Context, id pgtype.UUID) error
+	DeletePendingRecoveryContact(ctx context.Context, arg DeletePendingRecoveryContactParams) (int64, error)
 	// Deletes all recovery codes for a user. Used when regenerating codes
 	// (old codes are invalidated when new ones are issued).
 	DeleteRecoveryCodesByUser(ctx context.Context, userID pgtype.UUID) error
@@ -198,6 +204,7 @@ type Querier interface {
 	// dynamic client de-registration. Cascades to grants via FK.
 	DeleteRelyingParty(ctx context.Context, clientID string) error
 	DrainActiveSigningKey(ctx context.Context, retireAfter pgtype.Timestamptz) error
+	EnableBusinessTwoEmailRecovery(ctx context.Context, arg EnableBusinessTwoEmailRecoveryParams) (int64, error)
 	// Queries for the revocation_outbox table (durable theft-signal delivery;
 	// DESIGN §3.5, §3.5.2, §10). The query IS the contract (DESIGN §1.3):
 	// `sqlc generate` (via @codegen) produces typed Go — never hand-write DB types.
@@ -299,6 +306,7 @@ type Querier interface {
 	// caller must map both to 404 client_not_found, never 403 (403 would confirm
 	// the id exists under someone else).
 	GetNamespacedClient(ctx context.Context, arg GetNamespacedClientParams) (RelyingParty, error)
+	GetPendingRecoveryContact(ctx context.Context, arg GetPendingRecoveryContactParams) (PendingRecoveryContact, error)
 	// Gets the current lockout state for a user. Returns NULL if no record
 	// exists (user has never failed a recovery attempt).
 	GetRecoveryAttempts(ctx context.Context, userID pgtype.UUID) (RecoveryAttempt, error)
@@ -371,6 +379,7 @@ type Querier interface {
 	// verification when the kid is known from the JWT header.
 	GetSigningKeyByKid(ctx context.Context, kid string) (SigningKey, error)
 	GetUser(ctx context.Context, id pgtype.UUID) (User, error)
+	IncrementPendingRecoveryContactAttempt(ctx context.Context, arg IncrementPendingRecoveryContactAttemptParams) (int64, error)
 	// Increment retry count and set next attempt time with exponential backoff.
 	// Called when delivery fails but retries remain. The caller computes
 	// next_attempt_at based on the retry policy (5s, 30s, 5m, 30m, 1h cap).
@@ -382,6 +391,7 @@ type Querier interface {
 	// Batch insert recovery codes for a user. Used when generating a new set of
 	// recovery codes (typically 10 codes at enrollment time).
 	InsertRecoveryCodes(ctx context.Context, arg []InsertRecoveryCodesParams) (int64, error)
+	InsertRecoverySettingsMail(ctx context.Context, arg InsertRecoverySettingsMailParams) (int64, error)
 	// Queries for the revoked_jtis table (emergency JWT revocation via bloom filter;
 	// DESIGN §3.5). The query IS the contract (DESIGN §1.3): `sqlc generate` (via
 	// @codegen) produces typed Go — never hand-write DB types.
@@ -430,6 +440,7 @@ type Querier interface {
 	ListUserDEKsToRewrap(ctx context.Context, arg ListUserDEKsToRewrapParams) ([]ListUserDEKsToRewrapRow, error)
 	LockRecoveryAccount(ctx context.Context, arg LockRecoveryAccountParams) (AccountSecurityState, error)
 	LockRecoveryRequest(ctx context.Context, arg LockRecoveryRequestParams) (RecoveryRequest, error)
+	LockRecoverySettingsIntent(ctx context.Context, arg LockRecoverySettingsIntentParams) (RecoverySettingsIntent, error)
 	// Serializes rotation/seed/scheduler transactions across replicas.
 	LockSigningKeyRotation(ctx context.Context) error
 	// MarkMFAFactorUsed burns a one-time factor (e.g. a recovery code) so it can't
@@ -577,6 +588,7 @@ type Querier interface {
 	// failed_count or set locked_until after too many failures.
 	UpsertRecoveryAttempts(ctx context.Context, arg UpsertRecoveryAttemptsParams) (RecoveryAttempt, error)
 	UpsertRelyingParty(ctx context.Context, arg UpsertRelyingPartyParams) (RelyingParty, error)
+	VerifyPendingRecoveryContact(ctx context.Context, arg VerifyPendingRecoveryContactParams) (int64, error)
 }
 
 var _ Querier = (*Queries)(nil)

@@ -100,6 +100,7 @@ type Server struct {
 	// deliberately separate from the legacy recovery-code verifier so callers
 	// cannot mint a signup session by proving one saved code.
 	recoveryProtocol RecoveryProtocol
+	ownerRecovery    *RegionalRecoveryProtocol
 	// scopedSessions establishes the enrollment-only session on a successful
 	// POST /recovery/complete. Nil skips the cookie (dev-scaffold mode).
 	scopedSessions ScopedSessionIssuer
@@ -304,6 +305,12 @@ func (s *Server) WithRecoveryProtocol(protocol RecoveryProtocol) *Server {
 	return s
 }
 
+// WithOwnerRecovery attaches the region-local owner settings protocol.
+func (s *Server) WithOwnerRecovery(protocol *RegionalRecoveryProtocol) *Server {
+	s.ownerRecovery = protocol
+	return s
+}
+
 // WithRecoveryProxyToken restricts the public regional recovery contract to
 // calls forwarded by harbor-hot. Empty is retained for isolated unit tests.
 func (s *Server) WithRecoveryProxyToken(token string) *Server {
@@ -449,6 +456,11 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /recovery/replacement/begin", s.PostRecoveryReplacementBegin)
 	mux.HandleFunc("POST /recovery/replacement/finish", s.PostRecoveryReplacementFinish)
 	mux.HandleFunc("POST /recovery/acknowledge", s.PostRecoveryAcknowledge)
+	mux.HandleFunc("GET /security/recovery/state", s.GetOwnerRecoveryState)
+	mux.HandleFunc("POST /security/recovery/contact", s.PostOwnerRecoveryContact)
+	mux.HandleFunc("POST /security/recovery/contact/verify", s.PostOwnerRecoveryContactVerify)
+	mux.HandleFunc("POST /security/recovery/owner/assertion/begin", s.PostOwnerRecoveryAssertionBegin)
+	mux.HandleFunc("POST /security/recovery/owner/assertion/finish", s.PostOwnerRecoveryAssertionFinish)
 	mux.HandleFunc("GET /recovery/factors", s.ListCredentialsByUser)
 	mux.HandleFunc("POST /mfa/enroll", s.PostMFAEnroll)
 	mux.HandleFunc("POST /mfa/activate", s.PostMFAActivate)

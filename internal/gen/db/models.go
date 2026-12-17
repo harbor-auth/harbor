@@ -159,6 +159,19 @@ type MfaFactor struct {
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
+type PendingRecoveryContact struct {
+	ID               pgtype.UUID        `json:"id"`
+	UserID           pgtype.UUID        `json:"user_id"`
+	Region           string             `json:"region"`
+	AddressHash      []byte             `json:"address_hash"`
+	AddressEncrypted []byte             `json:"address_encrypted"`
+	CodeVerifier     []byte             `json:"code_verifier"`
+	ExpiresAt        pgtype.Timestamptz `json:"expires_at"`
+	VerifiedAt       pgtype.Timestamptz `json:"verified_at"`
+	Attempts         int32              `json:"attempts"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
 type RecoveryAttempt struct {
 	UserID      pgtype.UUID        `json:"user_id"`
 	FailedCount int32              `json:"failed_count"`
@@ -219,18 +232,19 @@ type RecoveryMailDelivery struct {
 }
 
 type RecoveryRequest struct {
-	ID                    pgtype.UUID        `json:"id"`
-	UserID                pgtype.UUID        `json:"user_id"`
-	Region                string             `json:"region"`
-	BrowserCookieHash     []byte             `json:"browser_cookie_hash"`
-	PolicyVersion         int64              `json:"policy_version"`
-	State                 string             `json:"state"`
-	StartedAt             pgtype.Timestamptz `json:"started_at"`
-	ExpiresAt             pgtype.Timestamptz `json:"expires_at"`
-	VerifiedAt            pgtype.Timestamptz `json:"verified_at"`
-	RegistrationExpiresAt pgtype.Timestamptz `json:"registration_expires_at"`
-	CompletedAt           pgtype.Timestamptz `json:"completed_at"`
-	CanceledAt            pgtype.Timestamptz `json:"canceled_at"`
+	ID                     pgtype.UUID        `json:"id"`
+	UserID                 pgtype.UUID        `json:"user_id"`
+	Region                 string             `json:"region"`
+	BrowserCookieHash      []byte             `json:"browser_cookie_hash"`
+	PolicyVersion          int64              `json:"policy_version"`
+	State                  string             `json:"state"`
+	StartedAt              pgtype.Timestamptz `json:"started_at"`
+	ExpiresAt              pgtype.Timestamptz `json:"expires_at"`
+	VerifiedAt             pgtype.Timestamptz `json:"verified_at"`
+	RegistrationExpiresAt  pgtype.Timestamptz `json:"registration_expires_at"`
+	CompletedAt            pgtype.Timestamptz `json:"completed_at"`
+	CanceledAt             pgtype.Timestamptz `json:"canceled_at"`
+	RegistrationSessionKey *string            `json:"registration_session_key"`
 }
 
 type RecoveryRequestContact struct {
@@ -245,6 +259,20 @@ type RecoveryRequestContact struct {
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
 	CancellationTokenHash []byte             `json:"cancellation_token_hash"`
 	CodeRequired          bool               `json:"code_required"`
+}
+
+type RecoverySettingsIntent struct {
+	ID                  pgtype.UUID        `json:"id"`
+	UserID              pgtype.UUID        `json:"user_id"`
+	Region              string             `json:"region"`
+	SessionID           string             `json:"session_id"`
+	WebauthnSessionHash []byte             `json:"webauthn_session_hash"`
+	PendingContactID    pgtype.UUID        `json:"pending_contact_id"`
+	ChangeHash          []byte             `json:"change_hash"`
+	OwnerEligible       bool               `json:"owner_eligible"`
+	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
+	ConsumedAt          pgtype.Timestamptz `json:"consumed_at"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
 }
 
 type RecoveryTotpStep struct {

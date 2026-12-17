@@ -196,6 +196,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err != nil || len(lookupKey) != 32 {
 		return errors.New("SIGNUP_IDENTIFIER_KEY must be a stable random 32-byte hex key")
 	}
+	identifierStore.WithRecoveryLookupKey(lookupKey)
 	mailer, err := signup.NewSMTPMailer(os.Getenv("SIGNUP_SMTP_ADDR"), os.Getenv("SIGNUP_SMTP_FROM"), os.Getenv("SIGNUP_SMTP_USERNAME"), os.Getenv("SIGNUP_SMTP_PASSWORD"))
 	if err != nil {
 		return err
@@ -233,7 +234,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("configure regional recovery protocol: %w", err)
 		}
-		regionalRecovery.WithRecoveryTOTPProofVerifier(mfaService).WithRecoveryCancellationURL(cancelURL).WithRecoveryRegistration(webauthnService, credentialStore)
+		regionalRecovery.WithRecoveryTOTPProofVerifier(mfaService).WithRecoveryCancellationURL(cancelURL).WithRecoveryRegistration(webauthnService, credentialStore).WithOwnerSettingsPasskeys(webauthnService).WithPrimaryContactEnsurer(identifierStore)
 		dispatcher, err := workers.NewEncryptedRecoveryMailDispatcher(lookupKey, mailer)
 		if err != nil {
 			return fmt.Errorf("configure recovery mail dispatcher: %w", err)
@@ -311,7 +312,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	// points into the exact same enrollment-only BFF session type.
 	mgmtServer.WithEmailSignup(emailSignup).WithSignupRegion(string(reg))
 	if regionalRecovery != nil {
-		mgmtServer.WithRecoveryProtocol(regionalRecovery).WithRecoveryProxyToken(regionalRecoveryProxyToken)
+		mgmtServer.WithRecoveryProtocol(regionalRecovery).WithRecoveryProxyToken(regionalRecoveryProxyToken).WithOwnerRecovery(regionalRecovery)
 	}
 	enrollmentSessionIssuer := &recoverySessionIssuer{bffSessions: bffStore, enrollmentSessions: enrollmentSessions}
 	// Shared by both PostRecoveryAcknowledge and the post-registration handoff

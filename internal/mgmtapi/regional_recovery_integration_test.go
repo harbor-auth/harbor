@@ -33,20 +33,25 @@ import (
 )
 
 func forgeRuntimeRecoveryAttestation(rpID, origin, challenge string) ([]byte, error) {
+	attestation, _, _, _, err := forgeRuntimeRecoveryCredential(rpID, origin, challenge)
+	return attestation, err
+}
+
+func forgeRuntimeRecoveryCredential(rpID, origin, challenge string) ([]byte, *ecdsa.PrivateKey, []byte, []byte, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
 	x, y := make([]byte, 32), make([]byte, 32)
 	key.X.FillBytes(x)
 	key.Y.FillBytes(y)
 	coseKey, err := cbor.Marshal(map[int]any{1: 2, 3: -7, -1: 1, -2: x, -3: y})
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
 	credID := make([]byte, 16)
 	if _, err := rand.Read(credID); err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
 	rpHash := sha256.Sum256([]byte(rpID))
 	authData := append([]byte(nil), rpHash[:]...)
@@ -60,26 +65,57 @@ func forgeRuntimeRecoveryAttestation(rpID, origin, challenge string) ([]byte, er
 	authData = append(authData, coseKey...)
 	attObj, err := cbor.Marshal(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": authData})
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
 	clientData, err := json.Marshal(map[string]string{"type": "webauthn.create", "challenge": challenge, "origin": origin})
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
 	id := base64.RawURLEncoding.EncodeToString(credID)
-	return json.Marshal(map[string]any{"id": id, "rawId": id, "type": "public-key", "response": map[string]string{"attestationObject": base64.RawURLEncoding.EncodeToString(attObj), "clientDataJSON": base64.RawURLEncoding.EncodeToString(clientData)}})
+	attestation, err := json.Marshal(map[string]any{"id": id, "rawId": id, "type": "public-key", "response": map[string]string{"attestationObject": base64.RawURLEncoding.EncodeToString(attObj), "clientDataJSON": base64.RawURLEncoding.EncodeToString(clientData)}})
+	return attestation, key, credID, coseKey, err
+}
+
+func forgeRuntimeRecoveryAssertion(rpID, origin, challenge string, credentialID, userHandle []byte, key *ecdsa.PrivateKey, signCount uint32) ([]byte, error) {
+	rpHash := sha256.Sum256([]byte(rpID))
+	authData := append([]byte(nil), rpHash[:]...)
+	authData = append(authData, 0x05) // user present and user verified
+	count := make([]byte, 4)
+	binary.BigEndian.PutUint32(count, signCount)
+	authData = append(authData, count...)
+	clientData, err := json.Marshal(map[string]string{"type": "webauthn.get", "challenge": challenge, "origin": origin})
+	if err != nil {
+		return nil, err
+	}
+	clientHash := sha256.Sum256(clientData)
+	signed := append(append([]byte(nil), authData...), clientHash[:]...)
+	signedHash := sha256.Sum256(signed)
+	signature, err := ecdsa.SignASN1(rand.Reader, key, signedHash[:])
+	if err != nil {
+		return nil, err
+	}
+	id := base64.RawURLEncoding.EncodeToString(credentialID)
+	response := map[string]string{
+		"authenticatorData": base64.RawURLEncoding.EncodeToString(authData),
+		"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientData),
+		"signature":         base64.RawURLEncoding.EncodeToString(signature),
+		"userHandle":        base64.RawURLEncoding.EncodeToString(userHandle),
+	}
+	return json.Marshal(map[string]any{"id": id, "rawId": id, "type": "public-key", "response": response})
 }
 
 type runtimeRecoveryMailCapture struct {
 	to, subject, body string
 	count             int
 	bodies            []string
+	recipients        []string
 }
 
 func (c *runtimeRecoveryMailCapture) SendMessage(_ context.Context, to, subject, body string) error {
 	c.to, c.subject, c.body = to, subject, body
 	c.count++
 	c.bodies = append(c.bodies, body)
+	c.recipients = append(c.recipients, to)
 	return nil
 }
 

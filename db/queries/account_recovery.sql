@@ -259,6 +259,82 @@ WHERE business_recovery_eligibility.user_id=EXCLUDED.user_id
  AND business_recovery_eligibility.client_id=EXCLUDED.client_id
  AND business_recovery_eligibility.owner_eligible=EXCLUDED.owner_eligible;
 
+-- name: CreatePendingRecoveryContact :one
+INSERT INTO pending_recovery_contacts(id,user_id,region,address_hash,address_encrypted,code_verifier,expires_at)
+SELECT sqlc.arg(id),u.id,u.region,sqlc.arg(address_hash),sqlc.arg(address_encrypted),sqlc.arg(code_verifier),sqlc.arg(expires_at)
+FROM users u JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
+WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active'
+ AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=u.id AND c.region=u.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
+ON CONFLICT(user_id,region) DO UPDATE SET id=EXCLUDED.id,address_hash=EXCLUDED.address_hash,address_encrypted=EXCLUDED.address_encrypted,
+ code_verifier=EXCLUDED.code_verifier,expires_at=EXCLUDED.expires_at,attempts=0,created_at=now()
+RETURNING *;
+
+-- name: GetPendingRecoveryContact :one
+SELECT p.* FROM pending_recovery_contacts p JOIN users u ON u.id=p.user_id AND u.region=p.region
+WHERE p.id=sqlc.arg(id) AND p.user_id=sqlc.arg(user_id) AND p.region=sqlc.arg(region) AND p.expires_at>now() AND p.attempts<5;
+
+-- name: VerifyPendingRecoveryContact :execrows
+UPDATE pending_recovery_contacts p SET verified_at=now()
+FROM users u WHERE p.id=sqlc.arg(id) AND p.user_id=sqlc.arg(user_id) AND p.region=sqlc.arg(region)
+ AND p.expires_at>now() AND p.attempts<5 AND p.verified_at IS NULL AND p.code_verifier=sqlc.arg(code_verifier)
+ AND u.id=p.user_id AND u.region=p.region;
+
+-- name: ActivatePendingRecoveryContact :execrows
+INSERT INTO recovery_contacts(id,user_id,region,address_hash,address_encrypted,verified_at,role)
+SELECT sqlc.arg(contact_id),p.user_id,p.region,p.address_hash,p.address_encrypted,now(),'backup'
+FROM pending_recovery_contacts p JOIN users u ON u.id=p.user_id AND u.region=p.region
+WHERE p.id=sqlc.arg(id) AND p.user_id=sqlc.arg(user_id) AND p.region=sqlc.arg(region)
+ AND p.expires_at>now() AND p.verified_at IS NOT NULL AND p.attempts<5;
+
+-- name: DeletePendingRecoveryContact :execrows
+DELETE FROM pending_recovery_contacts p USING users u
+WHERE p.id=sqlc.arg(id) AND p.user_id=sqlc.arg(user_id) AND p.region=sqlc.arg(region)
+ AND p.expires_at>now() AND p.verified_at IS NOT NULL AND u.id=p.user_id AND u.region=p.region;
+
+-- name: IncrementPendingRecoveryContactAttempt :execrows
+UPDATE pending_recovery_contacts p SET attempts=attempts+1
+FROM users u WHERE p.id=sqlc.arg(id) AND p.user_id=sqlc.arg(user_id) AND p.region=sqlc.arg(region)
+ AND p.expires_at>now() AND p.attempts<5 AND u.id=p.user_id AND u.region=p.region;
+
+-- name: CreateRecoverySettingsIntent :exec
+INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,pending_contact_id,change_hash,owner_eligible,expires_at)
+SELECT sqlc.arg(id),u.id,u.region,sqlc.arg(session_id),sqlc.arg(webauthn_session_hash),sqlc.narg(pending_contact_id),sqlc.arg(change_hash),sqlc.arg(owner_eligible),sqlc.arg(expires_at)
+FROM users u WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active';
+
+-- name: LockRecoverySettingsIntent :one
+SELECT i.* FROM recovery_settings_intents i JOIN users u ON u.id=i.user_id AND u.region=i.region
+WHERE i.id=sqlc.arg(id) AND i.user_id=sqlc.arg(user_id) AND i.region=sqlc.arg(region)
+ AND i.session_id=sqlc.arg(session_id) AND i.expires_at>now() AND i.consumed_at IS NULL FOR UPDATE OF i;
+
+-- name: ConsumeRecoverySettingsIntent :execrows
+UPDATE recovery_settings_intents SET consumed_at=now()
+WHERE id=sqlc.arg(id) AND user_id=sqlc.arg(user_id) AND region=sqlc.arg(region)
+ AND session_id=sqlc.arg(session_id) AND expires_at>now() AND consumed_at IS NULL;
+
+-- name: EnableBusinessTwoEmailRecovery :execrows
+UPDATE account_security_state s SET recovery_policy='business_two_email',business_protected=true,
+ policy_version=policy_version+1,session_version=session_version+1,updated_at=now()
+FROM users u, recovery_settings_intents i
+WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region) AND u.id=s.user_id AND u.region=s.region
+ AND i.id=sqlc.arg(intent_id) AND i.user_id=s.user_id AND i.region=s.region AND i.session_id=sqlc.arg(session_id)
+ AND i.expires_at>now() AND i.consumed_at IS NULL AND i.owner_eligible
+ AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.address_hash=i.change_hash)
+ AND s.recovery_policy<>'business_two_email'
+ AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
+ AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.verified_at IS NOT NULL)
+ AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.address_hash=i.change_hash)
+ AND EXISTS (SELECT 1 FROM business_recovery_eligibility e JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version);
+
+-- name: CancelPendingRecoveryForSettings :execrows
+UPDATE recovery_requests SET state='canceled',canceled_at=now()
+WHERE user_id=sqlc.arg(user_id) AND region=sqlc.arg(region) AND state IN ('pending','verified');
+
+-- name: InsertRecoverySettingsMail :execrows
+INSERT INTO recovery_mail_deliveries(id,user_id,region,message_kind,idempotency_key,payload_encrypted)
+SELECT sqlc.arg(id),u.id,u.region,'settings_verification',sqlc.arg(idempotency_key),sqlc.arg(payload_encrypted)
+FROM users u WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active';
+
 -- name: DeleteExpiredRecoveryState :execrows
 DELETE FROM recovery_attempt_budgets WHERE window_started_at < now() - sqlc.arg(retention)::interval;
 
@@ -288,5 +364,5 @@ SELECT EXISTS (
 -- name: EnsureAccountSecurityState :exec
 INSERT INTO account_security_state (user_id, region, recovery_policy, policy_version, session_version, business_protected)
 SELECT u.id, u.region, 'email', 1, 1, false FROM users u
-WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active'
+WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region)
 ON CONFLICT(user_id) DO NOTHING;
