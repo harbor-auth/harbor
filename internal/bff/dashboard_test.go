@@ -115,6 +115,27 @@ func TestDashboard_NilDepsReturn503(t *testing.T) {
 	TestNewDashboardHandler_RejectsMissingRequiredCollaborators(t)
 }
 
+func TestDashboardSecurityRecoveryRequiresCallerAndRendersRecoveryChoices(t *testing.T) {
+	h := newTestDashHandler(t, &fakeDashConsentStore{}, &fakeDashSessionStore{}, &fakeDashCredStore{}, nil)
+
+	unauthenticated := httptest.NewRecorder()
+	h.GetSecurityRecovery(unauthenticated, httptest.NewRequest(http.MethodGet, "/dashboard/security", nil))
+	if unauthenticated.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", unauthenticated.Code)
+	}
+
+	rec := httptest.NewRecorder()
+	h.GetSecurityRecovery(rec, authedCtxRequest(http.MethodGet, "/dashboard/security", "user-a"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated status = %d, want 200", rec.Code)
+	}
+	for _, want := range []string{"15 minutes", "two distinct verified email addresses", "Maybe later", "fresh passkey assertion"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("security page missing %q", want)
+		}
+	}
+}
+
 func authedCtxRequest(method, path, userID string) *http.Request {
 	r := httptest.NewRequest(method, path, nil)
 	return r.WithContext(ContextWithUserID(r.Context(), userID))

@@ -124,6 +124,11 @@ func TestGetSignup_RendersOnlyAcceptedRegions(t *testing.T) {
 			t.Errorf("GET /signup body missing region option %q", want)
 		}
 	}
+	for _, copy := range []string{"15-minute security wait", "authenticator app", "saved recovery code"} {
+		if !strings.Contains(body, copy) {
+			t.Errorf("GET /signup body missing recovery disclosure %q", copy)
+		}
+	}
 
 	// A region code that region.Parse rejects must never appear as an option.
 	if strings.Contains(body, `value="MARS"`) {
