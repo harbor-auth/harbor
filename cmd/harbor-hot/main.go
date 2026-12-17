@@ -16,7 +16,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -42,8 +41,6 @@ import (
 	"github.com/harbor-auth/harbor/internal/gen/openapi"
 	"github.com/harbor-auth/harbor/internal/httpserver"
 	"github.com/harbor-auth/harbor/internal/identity"
-	"github.com/harbor-auth/harbor/internal/mfa"
-	"github.com/harbor-auth/harbor/internal/mgmtapi"
 	"github.com/harbor-auth/harbor/internal/oidc"
 	"github.com/harbor-auth/harbor/internal/oidcapi"
 	"github.com/harbor-auth/harbor/internal/region"
@@ -292,28 +289,18 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 	q := gendb.New(pool)
 	var recoveryHandler http.Handler
 	if envBool("REGIONAL_RECOVERY_ENABLED") {
-		reg, err := region.Parse(envString("REGION", ""))
-		if err != nil {
-			return oidcapi.Config{}, hotGraph{}, fmt.Errorf("regional recovery requires REGION: %w", err)
+		proxyToken, err := loadMgmtHotProxyToken()
+		if err != nil || proxyToken == "" {
+			return oidcapi.Config{}, hotGraph{}, errors.New("REGIONAL_RECOVERY_ENABLED requires MGMT_HOT_PROXY_TOKEN")
 		}
-		lookupKey, err := hex.DecodeString(os.Getenv("SIGNUP_IDENTIFIER_KEY"))
-		if err != nil || len(lookupKey) != 32 {
-			return oidcapi.Config{}, hotGraph{}, errors.New("SIGNUP_IDENTIFIER_KEY must be a stable random 32-byte hex key")
+		recoveryURL := envString("REGIONAL_RECOVERY_MGMT_URL", "")
+		if err := validateProductionURL("REGIONAL_RECOVERY_MGMT_URL", recoveryURL); err != nil {
+			return oidcapi.Config{}, hotGraph{}, err
 		}
-		cancelURL, err := validateRecoveryCancellationURL(os.Getenv("REGIONAL_RECOVERY_CANCEL_URL"))
+		recoveryHandler, err = oidcapi.NewRegionalRecoveryProxy(recoveryURL, proxyToken)
 		if err != nil {
 			return oidcapi.Config{}, hotGraph{}, err
 		}
-		mfaService, err := mfa.NewService(mfa.ServiceConfig{Store: mfa.NewDBStore(q), Cipher: crypto.NewCipher(), Keys: clients.NewDBMFAKeyResolver(q, deps.userKeys)})
-		if err != nil {
-			return oidcapi.Config{}, hotGraph{}, fmt.Errorf("configure recovery MFA verifier: %w", err)
-		}
-		protocol, err := mgmtapi.NewRegionalRecoveryProtocol(pool, string(reg), lookupKey)
-		if err != nil {
-			return oidcapi.Config{}, hotGraph{}, err
-		}
-		protocol.WithRecoveryTOTPProofVerifier(mfaService).WithRecoveryCancellationURL(cancelURL)
-		recoveryHandler = mgmtapi.NewRecoveryOperationsHandler(protocol, string(reg), logger)
 	}
 	tokenIssuer, signingKeys, rotator, err := buildSigningStackWithProvider(ctx, pool, keyProvider, logger)
 	if err != nil {
@@ -350,6 +337,10 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 	if err != nil {
 		return oidcapi.Config{}, hotGraph{}, fmt.Errorf("harbor-hot: build OIDC service: %w", err)
 	}
+	recoveryImplementation := ""
+	if recoveryHandler != nil {
+		recoveryImplementation = "oidcapi.NewRegionalRecoveryProxy"
+	}
 	return oidcapi.Config{UserInfoSource: deps.identifiers, Issuer: issuer, SigningAlgorithm: signingAlgorithm(), Service: svc, Keys: signingKeys, Rotator: rotator, AuditRecorder: deps.auditRecorder, RevokedJTIStore: revokedStore, RevocationFilter: filter, RevocationPublisher: redisRevocationPublisher{redisClient}, RevokedJTIChecker: revokedJTIChecker{revokedStore}, AccountTokens: accountVersions, BusinessClientID: envString("BUSINESS_CLIENT_ID", ""), BusinessReadiness: accountVersions, BusinessEligibility: accountVersions, LogoutVerifier: verifier, Grants: grants, Clients: registry, SessionRevoker: sessionStore, RecoveryHandler: recoveryHandler}, hotGraph{
 		secretLoader:  deps.secretLoader,
 		auditRecorder: deps.auditRecorder,
@@ -359,23 +350,16 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 		revocations: true, outboxWorker: true, jwtVerifier: true,
 		logoutVerifier: true, sessionRevoker: true,
 		implementations: map[string]string{
-			"clients":       fmt.Sprintf("%T", registry),
-			"codes":         fmt.Sprintf("%T", codes),
-			"grants":        fmt.Sprintf("%T", grants),
-			"sessions":      fmt.Sprintf("%T", sessionStore),
-			"revocations":   fmt.Sprintf("%T", revokedStore),
-			"outbox":        fmt.Sprintf("%T", outbox),
-			"secret_loader": fmt.Sprintf("%T", deps.secretLoader),
+			"clients":          fmt.Sprintf("%T", registry),
+			"codes":            fmt.Sprintf("%T", codes),
+			"grants":           fmt.Sprintf("%T", grants),
+			"sessions":         fmt.Sprintf("%T", sessionStore),
+			"revocations":      fmt.Sprintf("%T", revokedStore),
+			"outbox":           fmt.Sprintf("%T", outbox),
+			"secret_loader":    fmt.Sprintf("%T", deps.secretLoader),
+			"recovery_handler": recoveryImplementation,
 		},
 	}, nil
-}
-
-func validateRecoveryCancellationURL(raw string) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "/recovery/cancel-confirmation" {
-		return "", errors.New("REGIONAL_RECOVERY_CANCEL_URL must be an absolute HTTPS recovery cancellation URL")
-	}
-	return u.String(), nil
 }
 
 func buildExternalKeyProvider(ctx context.Context, kmsConfig crypto.KMSConfig) (crypto.KeyProvider, error) {
@@ -432,7 +416,6 @@ func buildSigningStackWithProvider(ctx context.Context, pool *pgxpool.Pool, kp c
 // replace the insecure demo-user stub resolver (docs/DESIGN.md §9, audit
 // blocker 1.1). They are constructed once at startup from required storage.
 type bffDeps struct {
-	userKeys      crypto.KeyProvider
 	auditRecorder *identity.AuditRecorder
 	// identifiers shares enrollment's user-DEK provider, never the signing KEK.
 	identifiers *clients.DBIdentifierStore
@@ -465,7 +448,6 @@ func buildBFFDepsFromPool(pool *pgxpool.Pool, logger *slog.Logger) (bffDeps, err
 
 	q := gendb.New(pool)
 	return bffDeps{
-		userKeys:      keys,
 		identifiers:   clients.NewDBIdentifierStore(pool, keys, crypto.NewCipher()),
 		secretLoader:  clients.NewDBSecretLoader(q, keys, crypto.NewCipher()),
 		auditRecorder: identity.NewAuditRecorder(clients.NewDBComplianceUserLoader(q), q, keys, crypto.NewCipher(), logger),
@@ -596,6 +578,12 @@ var hotPathLimits = []endpointLimitSpec{
 	{path: "/revoke", endpoint: telemetry.EndpointRevoke, envKey: "REVOKE", defaultLimit: 120, defaultWindow: time.Minute},
 	{path: "/admin/keys/rotate", endpoint: telemetry.EndpointAdminRotate, envKey: "ADMIN_ROTATE", defaultLimit: 10, defaultWindow: time.Minute},
 	{path: "/admin/revoke-jwt", endpoint: telemetry.EndpointAdminRevoke, envKey: "ADMIN_REVOKE", defaultLimit: 10, defaultWindow: time.Minute},
+	{path: "/recovery/start", endpoint: telemetry.EndpointRecoveryStart, envKey: "RECOVERY_START", defaultLimit: 10, defaultWindow: time.Minute},
+	{path: "/recovery/status", endpoint: telemetry.EndpointRecoveryStatus, envKey: "RECOVERY_STATUS", defaultLimit: 60, defaultWindow: time.Minute},
+	{path: "/recovery/cancel-confirmation", endpoint: telemetry.EndpointRecoveryCancel, envKey: "RECOVERY_CANCEL", defaultLimit: 10, defaultWindow: time.Minute},
+	{path: "/recovery/proof", endpoint: telemetry.EndpointRecoveryProof, envKey: "RECOVERY_PROOF", defaultLimit: 10, defaultWindow: time.Minute},
+	{path: "/recovery/replacement/begin", endpoint: telemetry.EndpointRecoveryReplacement, envKey: "RECOVERY_REPLACEMENT_BEGIN", defaultLimit: 5, defaultWindow: time.Minute},
+	{path: "/recovery/replacement/finish", endpoint: telemetry.EndpointRecoveryReplacement, envKey: "RECOVERY_REPLACEMENT_FINISH", defaultLimit: 5, defaultWindow: time.Minute},
 }
 
 // buildRateLimits constructs one rate-limit middleware per hot-path endpoint.

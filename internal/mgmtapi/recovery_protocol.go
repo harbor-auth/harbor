@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"html/template"
@@ -82,6 +83,9 @@ func NewRecoveryOperationsHandler(protocol RecoveryProtocol, region string, logg
 
 func (s *Server) PostRecoveryStart(w http.ResponseWriter, r *http.Request) {
 	noRecoveryCache(w)
+	if !s.allowRecoveryProxy(w, r) {
+		return
+	}
 	if s.recoveryProtocol == nil {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery service not configured")
 		return
@@ -112,6 +116,9 @@ func (s *Server) PostRecoveryStart(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) GetRecoveryStatus(w http.ResponseWriter, r *http.Request) {
 	noRecoveryCache(w)
+	if !s.allowRecoveryProxy(w, r) {
+		return
+	}
 	if s.recoveryProtocol == nil {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery service not configured")
 		return
@@ -127,6 +134,9 @@ func (s *Server) GetRecoveryStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) PostRecoveryCancelConfirmation(w http.ResponseWriter, r *http.Request) {
 	noRecoveryCache(w)
+	if !s.allowRecoveryProxy(w, r) {
+		return
+	}
 	if s.recoveryProtocol == nil {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery service not configured")
 		return
@@ -160,6 +170,9 @@ func (s *Server) PostRecoveryCancelConfirmation(w http.ResponseWriter, r *http.R
 
 func (s *Server) GetRecoveryCancelConfirmation(w http.ResponseWriter, r *http.Request) {
 	noRecoveryCache(w)
+	if !s.allowRecoveryProxy(w, r) {
+		return
+	}
 	if s.recoveryProtocol == nil {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery service not configured")
 		return
@@ -178,6 +191,9 @@ func (s *Server) GetRecoveryCancelConfirmation(w http.ResponseWriter, r *http.Re
 
 func (s *Server) PostRecoveryProof(w http.ResponseWriter, r *http.Request) {
 	noRecoveryCache(w)
+	if !s.allowRecoveryProxy(w, r) {
+		return
+	}
 	if s.recoveryProtocol == nil {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery service not configured")
 		return
@@ -209,6 +225,9 @@ func (s *Server) PostRecoveryProof(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) PostRecoveryReplacementBegin(w http.ResponseWriter, r *http.Request) {
 	noRecoveryCache(w)
+	if !s.allowRecoveryProxy(w, r) {
+		return
+	}
 	if s.recoveryProtocol == nil {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery service not configured")
 		return
@@ -233,6 +252,9 @@ func (s *Server) PostRecoveryReplacementBegin(w http.ResponseWriter, r *http.Req
 
 func (s *Server) PostRecoveryReplacementFinish(w http.ResponseWriter, r *http.Request) {
 	noRecoveryCache(w)
+	if !s.allowRecoveryProxy(w, r) {
+		return
+	}
 	if s.recoveryProtocol == nil {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery service not configured")
 		return
@@ -256,6 +278,18 @@ func (s *Server) PostRecoveryReplacementFinish(w http.ResponseWriter, r *http.Re
 	}
 	http.SetCookie(w, &http.Cookie{Name: RecoveryBrowserCookieName, Value: "", Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	s.writeJSON(w, http.StatusOK, map[string]string{"status": "complete", "next": "/signin"})
+}
+
+func (s *Server) allowRecoveryProxy(w http.ResponseWriter, r *http.Request) bool {
+	if s.recoveryProxyToken == "" {
+		return true
+	}
+	got := r.Header.Get("X-Harbor-Recovery-Proxy")
+	if len(got) != len(s.recoveryProxyToken) || subtle.ConstantTimeCompare([]byte(got), []byte(s.recoveryProxyToken)) != 1 {
+		s.writeError(w, http.StatusForbidden, "invalid_request", "recovery request is unavailable")
+		return false
+	}
+	return true
 }
 
 func noRecoveryCache(w http.ResponseWriter) {

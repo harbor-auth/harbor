@@ -283,3 +283,35 @@ using their original keys before enabling recovery. These are rollout
 checks separate from implementation acceptance.
 
 [OpenSpec recovery contract](../../openspec/changes/user-account-recovery/specs/core/spec.md)
+
+## Regional worker setup for QA
+
+The management process owns the regional database queue, delayed-code
+scheduler, encrypted payload dispatch and SMTP delivery. Keep
+`REGIONAL_RECOVERY_ENABLED` off in both binaries until the coordinated test
+environment has the same `REGION` and `MGMT_HOT_PROXY_TOKEN` configured. For
+an enabled local pair, set these on `harbor-mgmt`:
+
+- `REGIONAL_RECOVERY_ENABLED=true`
+- `REGIONAL_RECOVERY_CANCEL_URL=https://<qa-host>/recovery/cancel-confirmation`
+- `REGION=<database-region>` and the shared 32-byte hex `SIGNUP_IDENTIFIER_KEY`
+- the isolated `DATABASE_URL`, `REDIS_URL`, and a QA SMTP endpoint through
+  `SIGNUP_SMTP_ADDR`, `SIGNUP_SMTP_FROM`, `SIGNUP_SMTP_USERNAME`, and
+  `SIGNUP_SMTP_PASSWORD`
+- `MGMT_HOT_PROXY_TOKEN` with at least 32 bytes
+
+Set `REGIONAL_RECOVERY_ENABLED=true`, the same proxy token, and
+`REGIONAL_RECOVERY_MGMT_URL` to the regional management HTTPS address on
+`harbor-hot`. The worker runs from the management process and polls every five
+seconds; multiple replicas are safe because the database claim uses leases.
+Never point this setup at production storage or mail.
+
+The repeatable isolated-database worker regression, including captured mail,
+the 15-minute delay, cancellation, proof validation and WebAuthn replacement,
+runs with:
+
+```sh
+DATABASE_URL='postgres://agent@127.0.0.1:5432/harbor_recovery_runtime_test?sslmode=disable' \
+REDIS_URL='redis://127.0.0.1:6379/15' \
+  go test -tags=integration ./internal/mgmtapi -run '^TestRecoveryEnabledRuntimeStartStatusIntegration$' -count=1
+```

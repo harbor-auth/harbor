@@ -114,7 +114,8 @@ type Server struct {
 	recoveryAudit RecoveryAuditLogger
 	// recoveryLimiter, when non-nil, gates the recovery endpoints. Nil disables
 	// rate limiting.
-	recoveryLimiter RecoveryRateLimiter
+	recoveryLimiter    RecoveryRateLimiter
+	recoveryProxyToken string
 	// recoveryRequirementClearer, when non-nil, backs POST /recovery/acknowledge:
 	// it flips a user's recovery_required flag to false. Nil puts that endpoint
 	// into a 503 state.
@@ -300,6 +301,13 @@ func (s *Server) WithRecovery(codes RecoveryCodeGenerator, store RecoveryCodeSto
 // WithRecoveryProtocol attaches the transactional browser recovery flow.
 func (s *Server) WithRecoveryProtocol(protocol RecoveryProtocol) *Server {
 	s.recoveryProtocol = protocol
+	return s
+}
+
+// WithRecoveryProxyToken restricts the public regional recovery contract to
+// calls forwarded by harbor-hot. Empty is retained for isolated unit tests.
+func (s *Server) WithRecoveryProxyToken(token string) *Server {
+	s.recoveryProxyToken = token
 	return s
 }
 

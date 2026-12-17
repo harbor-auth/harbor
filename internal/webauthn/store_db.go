@@ -318,6 +318,75 @@ func (s *DBStore) ReplaceCredentialsForRecovery(ctx context.Context, userID []by
 	return nil
 }
 
+// ReplaceCredentialsForRecoveryRequest commits a single credential only while
+// the same verified request, browser cookie hash, and registration ceremony
+// remain live. Cancellation serializes on the request row, so it wins or loses
+// atomically with this replacement.
+func (s *DBStore) ReplaceCredentialsForRecoveryRequest(ctx context.Context, userID []byte, requestID, browserHash, sessionKey string, cred gowebauthn.Credential) error {
+	uid, err := parseWebAuthnUserID(userID)
+	if err != nil {
+		return ErrUserNotFound
+	}
+	rid, err := uuid.Parse(requestID)
+	if err != nil {
+		return ErrUserNotFound
+	}
+	if s.tx == nil {
+		return errors.New("webauthn/store_db: recovery replacement requires a transaction pool")
+	}
+	user, err := s.q.GetUser(ctx, uid)
+	if err != nil {
+		return ErrUserNotFound
+	}
+	tx, err := s.tx.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("webauthn/store_db: begin recovery replacement: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() //nolint:errcheck // rollback is a no-op after commit.
+	var locked pgtype.UUID
+	if err := tx.QueryRow(ctx, `SELECT s.user_id FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region WHERE s.user_id=$1 AND s.region=$2 AND u.status='active' FOR UPDATE OF s,u`, uid, user.Region).Scan(&locked); err != nil {
+		return fmt.Errorf("webauthn/store_db: lock recovery account: %w", err)
+	}
+	var boundID pgtype.UUID
+	if err := tx.QueryRow(ctx, `SELECT r.id FROM recovery_requests r JOIN account_security_state s ON s.user_id=r.user_id AND s.region=r.region WHERE r.id=$1 AND r.user_id=$2 AND r.region=$3 AND r.browser_cookie_hash=$4 AND r.registration_session_key=$5 AND r.state='verified' AND r.policy_version=s.policy_version AND r.expires_at>now() AND r.registration_expires_at>now() FOR UPDATE OF r`, pgtype.UUID{Bytes: rid, Valid: true}, uid, user.Region, []byte(browserHash), sessionKey).Scan(&boundID); err != nil {
+		return fmt.Errorf("webauthn/store_db: lock browser-bound recovery request: %w", err)
+	}
+	var count int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM credentials WHERE user_id=$1 AND region=$2 AND type='passkey'`, uid, user.Region).Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrRecoveryRequiresExistingCredential
+	}
+	q := db.New(tx)
+	params := credentialParams(uid, user.Region, cred)
+	if _, err := q.CreateCredential(ctx, params); err != nil {
+		return fmt.Errorf("webauthn/store_db: create replacement credential: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM credentials WHERE user_id=$1 AND region=$2 AND id<>$3`, uid, user.Region, params.ID); err != nil {
+		return fmt.Errorf("webauthn/store_db: retire previous credentials: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE account_security_state SET session_version=session_version+1, updated_at=now() WHERE user_id=$1 AND region=$2`, uid, user.Region); err != nil {
+		return err
+	}
+	if err := q.SetRecoveryComplete(ctx, uid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE recovery_requests SET state='completed', completed_at=now(), registration_session_key=NULL WHERE id=$1 AND user_id=$2 AND region=$3 AND state='verified'`, boundID, uid, user.Region); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE recovery_requests SET state='canceled', canceled_at=now() WHERE user_id=$1 AND region=$2 AND id<>$3 AND state IN ('pending','verified')`, uid, user.Region, boundID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE sessions SET revoked_at=now() WHERE user_id=$1 AND region=$2 AND revoked_at IS NULL`, uid, user.Region); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO recovery_audit_events(id,user_id,region,request_id,event_type) VALUES($1,$2,$3,$4,'completed')`, pgtype.UUID{Bytes: uuid.New(), Valid: true}, uid, user.Region, boundID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // rowToGoCredential maps a sqlc Credential row to a go-webauthn Credential.
 func rowToGoCredential(row db.Credential) gowebauthn.Credential {
 	c := gowebauthn.Credential{

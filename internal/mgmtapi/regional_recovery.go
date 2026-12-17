@@ -1,20 +1,24 @@
 package mgmtapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/url"
 	"strings"
 	"time"
 
+	gowebauthn "github.com/go-webauthn/webauthn/webauthn"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/go-webauthn/webauthn/protocol"
 	db "github.com/harbor-auth/harbor/internal/gen/db"
 	"github.com/harbor-auth/harbor/internal/identity"
 	"github.com/harbor-auth/harbor/internal/recoverymail"
@@ -27,11 +31,13 @@ var errRecoveryOperationUnavailable = errors.New("mgmtapi: regional recovery ope
 // home-region database. The lookup key is the same stable key used by signup
 // to resolve a verified email identifier.
 type RegionalRecoveryProtocol struct {
-	pool       *pgxpool.Pool
-	region     string
-	lookupKey  []byte
-	totpProofs RecoveryTOTPProofVerifier
-	cancelURL  string
+	pool         *pgxpool.Pool
+	region       string
+	lookupKey    []byte
+	totpProofs   RecoveryTOTPProofVerifier
+	cancelURL    string
+	registration RecoveryRegistrationService
+	replacer     RecoveryCredentialReplacer
 }
 
 // RecoveryTOTPProofVerifier validates an enrolled recovery TOTP without
@@ -39,6 +45,14 @@ type RegionalRecoveryProtocol struct {
 // transaction that consumes every other proof.
 type RecoveryTOTPProofVerifier interface {
 	VerifyRecoveryTOTP(context.Context, string, string) (factorID string, timeStep int64, err error)
+}
+
+type RecoveryRegistrationService interface {
+	BeginRecoveryRegistration(context.Context, []byte) (*protocol.CredentialCreation, string, error)
+	VerifyRecoveryRegistration(context.Context, []byte, string, io.Reader) (*gowebauthn.Credential, error)
+}
+type RecoveryCredentialReplacer interface {
+	ReplaceCredentialsForRecoveryRequest(context.Context, []byte, string, string, string, gowebauthn.Credential) error
 }
 
 func NewRegionalRecoveryProtocol(pool *pgxpool.Pool, region string, lookupKey []byte) (*RegionalRecoveryProtocol, error) {
@@ -55,6 +69,11 @@ func (p *RegionalRecoveryProtocol) WithRecoveryTOTPProofVerifier(verifier Recove
 
 func (p *RegionalRecoveryProtocol) WithRecoveryCancellationURL(cancelURL string) *RegionalRecoveryProtocol {
 	p.cancelURL = strings.TrimSpace(cancelURL)
+	return p
+}
+
+func (p *RegionalRecoveryProtocol) WithRecoveryRegistration(service RecoveryRegistrationService, replacer RecoveryCredentialReplacer) *RegionalRecoveryProtocol {
+	p.registration, p.replacer = service, replacer
 	return p
 }
 
@@ -81,7 +100,7 @@ func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHas
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() //nolint:errcheck // rollback is a no-op after commit.
 	q := db.New(tx)
 	user, err := q.FindAccountIdentifier(ctx, db.FindAccountIdentifierParams{Region: region, Kind: "email", LookupHash: accountHash})
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && user.Status != "active" {
@@ -91,6 +110,9 @@ func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHas
 		return err
 	}
 	uid := pgtype.UUID{Bytes: user.ID.Bytes, Valid: true}
+	if _, err := q.LockRecoveryAccount(ctx, db.LockRecoveryAccountParams{UserID: uid, Region: region}); err != nil {
+		return nil
+	}
 	state, err := q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: uid, Region: region})
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && state.RecoveryPolicy == "" {
 		return nil
@@ -244,7 +266,7 @@ func (p *RegionalRecoveryProtocol) ConfirmCancellation(ctx context.Context, regi
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() //nolint:errcheck // rollback is a no-op after commit.
 	q = db.New(tx)
 	if _, err := q.LockRecoveryAccount(ctx, db.LockRecoveryAccountParams{UserID: requestRef.UserID, Region: region}); err != nil {
 		return errRecoveryOperationUnavailable
@@ -298,7 +320,7 @@ func (p *RegionalRecoveryProtocol) VerifyProofs(ctx context.Context, region, bro
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() //nolint:errcheck // rollback is a no-op after commit.
 	q = db.New(tx)
 	state, err := q.LockRecoveryAccount(ctx, db.LockRecoveryAccountParams{UserID: requestRef.UserID, Region: region})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -398,12 +420,53 @@ func (p *RegionalRecoveryProtocol) VerifyProofs(ctx context.Context, region, bro
 	return tx.Commit(ctx)
 }
 
-func (p *RegionalRecoveryProtocol) BeginReplacement(context.Context, string, string) (json.RawMessage, error) {
-	return nil, errRecoveryOperationUnavailable
+func (p *RegionalRecoveryProtocol) BeginReplacement(ctx context.Context, region, browserHash string) (json.RawMessage, error) {
+	if region != p.region || browserHash == "" || p.registration == nil {
+		return nil, errRecoveryOperationUnavailable
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() //nolint:errcheck // rollback is a no-op after commit.
+	var id, userID pgtype.UUID
+	if err := tx.QueryRow(ctx, `SELECT s.user_id FROM account_security_state s JOIN recovery_requests r ON r.user_id=s.user_id AND r.region=s.region JOIN users u ON u.id=s.user_id AND u.region=s.region WHERE r.region=$1 AND r.browser_cookie_hash=$2 AND r.state='verified' AND r.policy_version=s.policy_version AND r.expires_at>now() AND r.registration_expires_at>now() AND u.status='active' FOR UPDATE OF s,u`, region, []byte(browserHash)).Scan(&userID); err != nil {
+		return nil, errRecoveryOperationUnavailable
+	}
+	if err := tx.QueryRow(ctx, `SELECT r.id FROM recovery_requests r WHERE r.user_id=$1 AND r.region=$2 AND r.browser_cookie_hash=$3 AND r.state='verified' AND r.expires_at>now() AND r.registration_expires_at>now() FOR UPDATE`, userID, region, []byte(browserHash)).Scan(&id); err != nil {
+		return nil, errRecoveryOperationUnavailable
+	}
+	options, sessionKey, err := p.registration.BeginRecoveryRegistration(ctx, userID.Bytes[:])
+	if err != nil {
+		return nil, errRecoveryOperationUnavailable
+	}
+	if _, err := tx.Exec(ctx, `UPDATE recovery_requests SET registration_session_key=$1 WHERE id=$2 AND state='verified'`, sessionKey, id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return json.Marshal(options)
 }
 
-func (p *RegionalRecoveryProtocol) FinishReplacement(context.Context, string, string, []byte) error {
-	return errRecoveryOperationUnavailable
+func (p *RegionalRecoveryProtocol) FinishReplacement(ctx context.Context, region, browserHash string, body []byte) error {
+	if region != p.region || browserHash == "" || p.registration == nil || p.replacer == nil || len(body) == 0 {
+		return errRecoveryOperationUnavailable
+	}
+	var id, userID pgtype.UUID
+	var sessionKey string
+	err := p.pool.QueryRow(ctx, `SELECT r.id,r.user_id,r.registration_session_key FROM recovery_requests r JOIN account_security_state s ON s.user_id=r.user_id AND s.region=r.region JOIN users u ON u.id=r.user_id AND u.region=r.region WHERE r.region=$1 AND r.browser_cookie_hash=$2 AND r.state='verified' AND r.policy_version=s.policy_version AND r.expires_at>now() AND r.registration_expires_at>now() AND r.registration_session_key IS NOT NULL AND u.status='active'`, region, []byte(browserHash)).Scan(&id, &userID, &sessionKey)
+	if err != nil {
+		return errRecoveryOperationUnavailable
+	}
+	credential, err := p.registration.VerifyRecoveryRegistration(ctx, userID.Bytes[:], sessionKey, bytes.NewReader(body))
+	if err != nil {
+		return errRecoveryOperationUnavailable
+	}
+	if err := p.replacer.ReplaceCredentialsForRecoveryRequest(ctx, userID.Bytes[:], uuid.UUID(id.Bytes).String(), browserHash, sessionKey, *credential); err != nil {
+		return errRecoveryOperationUnavailable
+	}
+	return nil
 }
 
 func (p *RegionalRecoveryProtocol) identifierHash(region, email string) []byte {

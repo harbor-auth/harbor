@@ -89,6 +89,26 @@ func (s *Service) BeginRegistration(ctx context.Context, userID []byte) (*protoc
 	return s.persistSession(ctx, options, session)
 }
 
+// BeginRecoveryRegistration shares the ordinary passkey creation ceremony but
+// keeps recovery persistence under the caller's request transaction.
+func (s *Service) BeginRecoveryRegistration(ctx context.Context, userID []byte) (*protocol.CredentialCreation, string, error) {
+	user, err := s.store.GetUser(ctx, userID)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(user.WebAuthnCredentials()) == 0 {
+		return nil, "", ErrRecoveryRequiresExistingCredential
+	}
+	options, session, err := s.wa.BeginRegistration(user,
+		gowebauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
+		gowebauthn.WithCredentialParameters(append([]protocol.CredentialParameter{{Type: protocol.PublicKeyCredentialType, Algorithm: webauthncose.AlgMLDSA44}, {Type: protocol.PublicKeyCredentialType, Algorithm: webauthncose.AlgMLDSA65}, {Type: protocol.PublicKeyCredentialType, Algorithm: webauthncose.AlgMLDSA87}}, gowebauthn.CredentialParametersDefault()...)),
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	return s.persistSession(ctx, options, session)
+}
+
 // FinishRegistration verifies the authenticator's attestation response against
 // the stored challenge and, on success, persists the new passkey.
 func (s *Service) FinishRegistration(ctx context.Context, userID []byte, sessionKey string, body io.Reader) (*gowebauthn.Credential, error) {
@@ -133,6 +153,19 @@ func (s *Service) FinishRecoveryRegistration(ctx context.Context, userID []byte,
 		return nil, err
 	}
 	return cred, nil
+}
+
+// VerifyRecoveryRegistration verifies and consumes a recovery ceremony without
+// writing the credential. The caller must commit it with the bound request.
+func (s *Service) VerifyRecoveryRegistration(ctx context.Context, userID []byte, sessionKey string, body io.Reader) (*gowebauthn.Credential, error) {
+	user, err := s.store.GetUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(user.WebAuthnCredentials()) == 0 {
+		return nil, ErrRecoveryRequiresExistingCredential
+	}
+	return s.verifyRegistration(ctx, userID, sessionKey, body)
 }
 
 // verifyRegistration takes the stored ceremony session and validates the

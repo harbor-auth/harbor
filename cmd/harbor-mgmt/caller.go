@@ -51,6 +51,18 @@ type recoverySessionIssuer struct {
 var _ mgmtapi.ScopedSessionIssuer = (*recoverySessionIssuer)(nil)
 
 func (i *recoverySessionIssuer) IssueEnrollmentSession(ctx context.Context, userID, returnTo string) (string, error) {
+	return i.issueEnrollmentSession(ctx, userID, returnTo, true)
+}
+
+// IssueSignupHandoffSession creates the post-first-passkey setup session. It
+// remains enrollment-only until recovery setup is acknowledged, but its
+// ceremony is signup, not lost-device recovery; only the latter may use the
+// replacement-passkey path.
+func (i *recoverySessionIssuer) IssueSignupHandoffSession(ctx context.Context, userID, returnTo string) (string, error) {
+	return i.issueEnrollmentSession(ctx, userID, returnTo, false)
+}
+
+func (i *recoverySessionIssuer) issueEnrollmentSession(ctx context.Context, userID, returnTo string, recovery bool) (string, error) {
 	if i == nil || i.bffSessions == nil || i.enrollmentSessions == nil {
 		return "", fmt.Errorf("recovery session issuer is not configured")
 	}
@@ -62,7 +74,7 @@ func (i *recoverySessionIssuer) IssueEnrollmentSession(ctx context.Context, user
 	if err != nil {
 		return "", err
 	}
-	if err := i.enrollmentSessions.Save(ctx, token, handle, true, returnTo); err != nil {
+	if err := i.enrollmentSessions.Save(ctx, token, handle, recovery, returnTo); err != nil {
 		return "", fmt.Errorf("save recovery enrollment handoff: %w", err)
 	}
 	if err := i.bffSessions.Create(ctx, bff.BFFSessionRecord{
@@ -70,7 +82,7 @@ func (i *recoverySessionIssuer) IssueEnrollmentSession(ctx context.Context, user
 		UserID:             userID,
 		SessionScope:       bff.SessionScopeEnrollmentOnly,
 		RecoveryRequired:   true,
-		RecoveryEnrollment: true,
+		RecoveryEnrollment: recovery,
 		ReturnTo:           returnTo,
 		ExpiresAt:          time.Now().Add(10 * time.Minute),
 	}); err != nil {
@@ -287,7 +299,14 @@ func wirePostRegistrationHandoff(next http.Handler, sessions mgmtapi.EnrollmentS
 			if issuer == nil {
 				return
 			}
-			token, err := issuer.IssueEnrollmentSession(r.Context(), userID, returnTo)
+			var token string
+			if signupIssuer, ok := issuer.(interface {
+				IssueSignupHandoffSession(context.Context, string, string) (string, error)
+			}); ok {
+				token, err = signupIssuer.IssueSignupHandoffSession(r.Context(), userID, returnTo)
+			} else {
+				token, err = issuer.IssueEnrollmentSession(r.Context(), userID, returnTo)
+			}
 			if err != nil {
 				logger.ErrorContext(r.Context(), "post-registration handoff: issue enrollment session failed", "error", err)
 				return

@@ -65,7 +65,9 @@ func Decrypt(key []byte, region string, ciphertext []byte) (Payload, error) {
 
 func CodeVerifier(key []byte, region, requestID, contactID string, policyVersion int64, code string) []byte {
 	h := hmac.New(sha256.New, key)
-	_, _ = fmt.Fprintf(h, "harbor-recovery-email-code-v1\x00%s\x00%s\x00%s\x00%d\x00%s", region, requestID, contactID, policyVersion, code)
+	if _, err := fmt.Fprintf(h, "harbor-recovery-email-code-v1\x00%s\x00%s\x00%s\x00%d\x00%s", region, requestID, contactID, policyVersion, code); err != nil {
+		return nil
+	}
 	return h.Sum(nil)
 }
 

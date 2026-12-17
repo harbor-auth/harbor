@@ -73,6 +73,35 @@ func TestPostRecoveryStartSetsHashedBrowserBinding(t *testing.T) {
 	}
 }
 
+func TestRecoveryRoutesRequireRegionalProxyCredentialWhenConfigured(t *testing.T) {
+	server := newTestServer(nil).WithRecoveryProtocol(&protocolFake{}).WithRecoveryProxyToken("shared-regional-secret")
+	mux := http.NewServeMux()
+	server.Routes(mux)
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, "/recovery/start"}, {http.MethodGet, "/recovery/status"},
+		{http.MethodPost, "/recovery/proof"}, {http.MethodPost, "/recovery/replacement/begin"},
+		{http.MethodPost, "/recovery/replacement/finish"}, {http.MethodPost, "/recovery/cancel-confirmation"},
+	} {
+		req := httptest.NewRequest(route.method, route.path, strings.NewReader(`{}`))
+		req.Host = "harbor.example"
+		req.Header.Set("Origin", "https://harbor.example")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s %s status=%d, want 403", route.method, route.path, rec.Code)
+		}
+		req = httptest.NewRequest(route.method, route.path, strings.NewReader(`{}`))
+		req.Host = "harbor.example"
+		req.Header.Set("Origin", "https://harbor.example")
+		req.Header.Set("X-Harbor-Recovery-Proxy", "shared-regional-secret")
+		rec = httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code == http.StatusForbidden {
+			t.Errorf("%s %s rejected configured regional proxy", route.method, route.path)
+		}
+	}
+}
+
 func TestRecoveryProofRequiresSameBrowserAndSubmitsAllProofsTogether(t *testing.T) {
 	flow := &protocolFake{}
 	s := newTestServer(nil).WithRecoveryProtocol(flow)

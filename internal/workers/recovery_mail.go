@@ -149,15 +149,6 @@ func (w *RecoveryMailWorker) RunOnce(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-type recoveryMailCodeQuerier interface {
-	QueueDueRecoveryCodes(context.Context, string) ([]db.QueueDueRecoveryCodesRow, error)
-	GetRecoveryRequestForCodeMail(context.Context, db.GetRecoveryRequestForCodeMailParams) (db.RecoveryRequest, error)
-	GetAcceptedRecoveryAlertPayload(context.Context, db.GetAcceptedRecoveryAlertPayloadParams) ([]byte, error)
-	StoreRecoveryEmailCodeVerifier(context.Context, db.StoreRecoveryEmailCodeVerifierParams) (int64, error)
-	QueueRecoveryMail(context.Context, db.QueueRecoveryMailParams) (int64, error)
-	SetRecoveryMailPayload(context.Context, db.SetRecoveryMailPayloadParams) (int64, error)
-}
-
 // DBRecoveryMailCodeScheduler turns accepted alerts that have completed their
 // 15-minute hold into durable, encrypted one-time code deliveries. All state
 // changes for each destination commit together, so a failed enqueue cannot
@@ -198,7 +189,7 @@ func (s *DBRecoveryMailCodeScheduler) scheduleOne(ctx context.Context, region st
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() //nolint:errcheck // rollback is a no-op after commit.
 	q := db.New(tx)
 	request, err := q.GetRecoveryRequestForCodeMail(ctx, db.GetRecoveryRequestForCodeMailParams{ID: due.RequestID, Region: region})
 	if err != nil {
