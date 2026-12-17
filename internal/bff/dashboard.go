@@ -131,10 +131,27 @@ func (h *DashboardHandler) Routes(mux *http.ServeMux) {
 	mux.Handle("POST /dashboard/apps/{grant_id}/revoke", mutating(http.HandlerFunc(h.PostRevokeApp)))
 	mux.Handle("GET /dashboard/activity", read(http.HandlerFunc(h.GetActivity)))
 	mux.Handle("GET /dashboard/sessions", read(http.HandlerFunc(h.GetSessions)))
+	mux.Handle("GET /dashboard/security", read(http.HandlerFunc(h.GetSecurityRecovery)))
+	// Canonical route used by Core and Cloud when directing an authenticated
+	// user to recovery settings. Keep the dashboard path as a backwards
+	// compatible alias for existing navigation.
+	mux.Handle("GET /security/recovery", read(http.HandlerFunc(h.GetSecurityRecovery)))
 	mux.Handle("POST /dashboard/sessions/{session_id}/revoke", mutating(http.HandlerFunc(h.PostRevokeSession)))
 	mux.Handle("POST /dashboard/credentials/{credential_id}/revoke", mutating(http.HandlerFunc(h.PostRevokeCredential)))
 	mux.Handle("GET /dashboard/relay", read(http.HandlerFunc(h.GetRelayToggles)))
 	mux.Handle("POST /dashboard/relay/{address_id}/deactivate", mutating(http.HandlerFunc(h.PostDeactivateRelay)))
+}
+
+// GetSecurityRecovery renders the recovery and authenticator settings entry
+// point. Policy changes are completed by the authenticated Core security API,
+// which performs its own fresh passkey assertion check for each mutation.
+func (h *DashboardHandler) GetSecurityRecovery(w http.ResponseWriter, r *http.Request) {
+	if UserIDFromContext(r.Context()) == "" {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	h.pageViews.Inc(telemetry.Endpoint(telemetry.EndpointDashboard))
+	h.renderTemplate(w, r, "security_recovery.html", nil)
 }
 
 // --- view data types (passed to html/template; all user-supplied strings are

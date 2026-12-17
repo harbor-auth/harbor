@@ -209,10 +209,36 @@ func TestService_FinishRecoveryRegistration_UnknownUser(t *testing.T) {
 }
 
 func TestService_FinishRecoveryRegistration_NoSession(t *testing.T) {
-	svc, _ := newTestService(t)
-	_, err := svc.FinishRecoveryRegistration(context.Background(), []byte("demo-user"), "missing-key", strings.NewReader("{}"))
+	store := NewInMemoryStore()
+	store.PutUser(NewUser([]byte("demo-user"), "demo@harbor.local", "Demo", []gowebauthn.Credential{{ID: []byte("old-key")}}))
+	svc, err := NewService(testConfig(), store, NewInMemorySessionStore())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	_, err = svc.FinishRecoveryRegistration(context.Background(), []byte("demo-user"), "missing-key", strings.NewReader("{}"))
 	if !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("err = %v, want ErrSessionNotFound", err)
+	}
+}
+
+func TestService_FinishRecoveryRegistration_RejectsFirstCredential(t *testing.T) {
+	store := NewInMemoryStore()
+	store.PutUser(NewUser([]byte("new-account"), "new@harbor.local", "New account", nil))
+	sessions := NewInMemorySessionStore()
+	svc, err := NewService(testConfig(), store, sessions)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	_, sessionKey, err := svc.BeginRegistration(context.Background(), []byte("new-account"))
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	_, err = svc.FinishRecoveryRegistration(context.Background(), []byte("new-account"), sessionKey, strings.NewReader("not-json"))
+	if !errors.Is(err, ErrRecoveryRequiresExistingCredential) {
+		t.Fatalf("FinishRecoveryRegistration error = %v, want %v", err, ErrRecoveryRequiresExistingCredential)
+	}
+	if store.RecoveryCleared([]byte("new-account")) {
+		t.Fatal("recovery path must not activate or clear setup for a first credential")
 	}
 }
 

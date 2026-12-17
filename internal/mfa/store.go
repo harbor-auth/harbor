@@ -3,6 +3,7 @@ package mfa
 import (
 	"context"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -95,22 +96,27 @@ type Store interface {
 	// false → true. It only affects an unused factor, so a double-spend is a
 	// harmless no-op; marking a missing factor is also a no-op.
 	MarkUsed(ctx context.Context, factorID string) error
+	// ConsumeTOTPTimeStep atomically records use of one TOTP time step. A step
+	// shared with activation, step-up, or recovery can be accepted only once.
+	ConsumeTOTPTimeStep(ctx context.Context, userID, factorID string, timeStep int64) (bool, error)
 }
 
 // InMemoryStore is a development/testing Store. It is NOT for production use —
 // it holds encrypted secrets in process memory with no persistence. It exists
 // so the TOTPService can be unit-tested without a database.
 type InMemoryStore struct {
-	mu      sync.RWMutex
-	factors map[string]StoredFactor
-	now     func() time.Time
+	mu                sync.RWMutex
+	factors           map[string]StoredFactor
+	consumedTOTPSteps map[string]bool
+	now               func() time.Time
 }
 
 // NewInMemoryStore returns an empty in-memory Store.
 func NewInMemoryStore() *InMemoryStore {
 	return &InMemoryStore{
-		factors: make(map[string]StoredFactor),
-		now:     time.Now,
+		factors:           make(map[string]StoredFactor),
+		consumedTOTPSteps: make(map[string]bool),
+		now:               time.Now,
 	}
 }
 
@@ -185,6 +191,21 @@ func (s *InMemoryStore) MarkUsed(_ context.Context, factorID string) error {
 		s.factors[factorID] = f
 	}
 	return nil
+}
+
+func (s *InMemoryStore) ConsumeTOTPTimeStep(_ context.Context, userID, factorID string, timeStep int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	factor, ok := s.factors[factorID]
+	if !ok || factor.UserID != userID || factor.Type != FactorTypeTOTP {
+		return false, ErrFactorNotFound
+	}
+	key := userID + ":" + factorID + ":" + strconv.FormatInt(timeStep, 10)
+	if s.consumedTOTPSteps[key] {
+		return false, nil
+	}
+	s.consumedTOTPSteps[key] = true
+	return true, nil
 }
 
 // Compile-time assertion: InMemoryStore implements Store.

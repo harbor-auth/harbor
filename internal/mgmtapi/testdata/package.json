@@ -1,0 +1,8 @@
+{
+  "name": "harbor-recovery-browser-tests",
+  "private": true,
+  "description": "Pinned Playwright dependency for Harbor's recovery integration browser test",
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

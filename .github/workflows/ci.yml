@@ -339,6 +339,9 @@ jobs:
       - name: Require Chrome for the cross-site cookie regression
         run: google-chrome --version
 
+      - name: Install pinned browser-test dependency
+        run: npm ci --prefix internal/mgmtapi/testdata --ignore-scripts
+
       - name: Apply DB migrations
         run: nix develop -c make migrate
 
@@ -353,17 +356,13 @@ jobs:
       - name: Assert the real-Postgres/Redis suites actually ran (no silent skip)
         run: |
           set -euo pipefail
-          # Every TestIntegration* (internal/cloudapi) and
-          # TestRunBuildsDurableManagementGraph (cmd/harbor-mgmt) test's ONLY
-          # external dependency is DATABASE_URL/REDIS_URL, both set above —
-          # neither may legitimately report SKIP in this job. (The two
-          # KMS-emulator-dependent tests named in this job's header comment are
-          # deliberately excluded from this pattern — their names don't start
-          # with "TestIntegration" or equal "TestRunBuildsDurableManagementGraph".)
-          if grep -E '^--- SKIP: (TestIntegration|TestRunBuildsDurableManagementGraph)' integration-test.log; then
-            echo '==> ERROR: a Postgres/Redis-only integration test reported SKIP —'
-            echo '    DATABASE_URL/REDIS_URL were set, so this means requireIntegrationDeps'
-            echo '    (or its cmd/harbor-mgmt equivalent) is skipping for some OTHER reason.'
+          # Database/Redis-only tests and the owner browser integration must
+          # run in this job. The latter uses DATABASE_URL when no dedicated
+          # TEST_DATABASE_URL is set and is also required by the positive
+          # control below. KMS-emulator-dependent tests remain excluded.
+          if grep -E '^--- SKIP: (TestIntegration|TestRunBuildsDurableManagementGraph|TestOwnerRecoveryBrowserIntegration)' integration-test.log; then
+            echo '==> ERROR: a required real-service or browser integration test reported SKIP —'
+            echo '    Check DATABASE_URL/REDIS_URL, Playwright and system Chrome setup.'
             echo '    That is exactly the failure mode this job exists to prevent: a skip'
             echo '    masquerading as a pass. Fix the dependency wiring above, do not just'
             echo '    let this check pass.'
@@ -391,6 +390,7 @@ jobs:
             'TestRunBuildsDurableManagementGraph' \
             'TestProductionUserInfoHTTPChain' \
             'TestCrossSiteAuthorizationReachesBoundSignin' \
+            'TestOwnerRecoveryBrowserIntegration' \
           ; do
             if ! grep -q -- "--- PASS: $want" integration-test.log; then
               echo "==> ERROR: expected integration test $want did not PASS (or did not run at all)."

@@ -52,40 +52,39 @@ introduced anywhere in this page or its supporting handlers.
 **When** the request is processed
 **Then** the parameter has no effect on which user's credential is created or asserted
 
-### Requirement: REQ-003 Recovery setup is mandatory before any full-scope surface
+### Requirement: REQ-003 Signup remains gated until a usable recovery policy is confirmed
 
-The system SHALL require recovery setup to complete before a newly-signed-up
-user can reach any route protected by `bff.RequireFullScope`, using the
-existing `recovery_required` / `SessionScopeEnrollmentOnly` gate — not a new
-flag.
+The system SHALL keep the existing `recovery_required` /
+`SessionScopeEnrollmentOnly` gate in force until signup has established a
+usable recovery policy. Saved account recovery codes MAY be skipped when a
+different usable policy is confirmed; code enrollment MUST NOT be the only
+way to clear the gate. The gate MUST NOT be cleared by a recovery request,
+recovery browser cookie, or an unauthenticated acknowledgement.
 
-Upon a successful first `/webauthn/register/finish`, the system MUST establish
-an enrollment-only-scoped BFF session for the new user via the existing
-`mgmtapi.ScopedSessionIssuer.IssueEnrollmentSession` seam (the same seam the
-lost-device recovery ceremony already uses), then serve `GET /signup/recovery`
-under that session. The recovery step MUST use the existing
-`POST /recovery/codes` endpoint and MUST NOT clear `recovery_required` through
-any path other than the one `internal/identity` and `internal/mgmtapi/recovery.go`
-already implement.
+Only a pending account may register its first passkey. The signup handoff
+MUST remain bound to its validated return destination and pending enrollment
+state. Recovery MUST NOT issue or reuse the signup acknowledgement to promote
+an enrollment session, add another key, or authorize an app. A completed
+recovery registers exactly one replacement through its own browser-bound
+ceremony and requires ordinary sign-in afterward.
 
-```go
-// Existing seam, reused (not reinvented) for the post-registration handoff:
-type ScopedSessionIssuer interface {
-    IssueEnrollmentSession(ctx context.Context, userID, returnTo string) (string, error)
-}
-```
+#### Scenario: A user without a confirmed usable policy cannot reach full scope
 
-#### Scenario: A user who skips recovery setup cannot reach the dashboard
+**Given** a newly signed-up user whose recovery policy is not yet usable
+**When** they request a route protected by `RequireFullScope`
+**Then** the existing enrollment-only gate blocks access with its generic setup response
 
-**Given** a user who has completed `/signup/passkey` but not `/signup/recovery`
-**When** they request a route protected by `RequireFullScope` (e.g. `/dashboard`)
-**Then** the response is `403` with a generic "complete account setup first" message, unchanged from the existing `RequireFullScope` behavior
+#### Scenario: A usable policy can satisfy signup without saved codes
 
-#### Scenario: Completing recovery setup clears recovery_required exactly once
+**Given** a newly signed-up user who confirms a usable recovery policy that does not rely on saved codes
+**When** signup setup completes
+**Then** the recovery gate clears only through the authenticated policy confirmation path and full-scope access becomes available
 
-**Given** a user in an enrollment-only-scoped session who completes the recovery-setup step correctly
-**When** the step's server-side completion path runs
-**Then** `users.recovery_required` becomes `false` in the database and a later `RequireFullScope` route succeeds for that user
+#### Scenario: Recovery cannot promote signup state or add a first key
+
+**Given** a recovery request or recovery cookie presented to a signup acknowledgement route
+**When** the route evaluates the request
+**Then** it cannot promote the enrollment session, register a first key, add an extra key, or authorize an app
 
 ### Requirement: REQ-004 return_to is allowlisted and never blindly reflected
 

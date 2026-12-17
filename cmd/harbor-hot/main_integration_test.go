@@ -28,6 +28,9 @@ func TestRunBuildsDurableLiveGraph(t *testing.T) {
 	t.Setenv("ADMIN_API_TOKEN", "integration-admin-token-at-least-32-bytes")
 	t.Setenv("ADDR", "127.0.0.1:0")
 	t.Setenv("REGION", "EU")
+	t.Setenv("REGIONAL_RECOVERY_ENABLED", "true")
+	t.Setenv("REGIONAL_RECOVERY_MGMT_URL", "http://127.0.0.1:18082")
+	t.Setenv("MGMT_HOT_PROXY_TOKEN", "integration-regional-recovery-proxy-token-32")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -54,14 +57,15 @@ func TestRunBuildsDurableLiveGraph(t *testing.T) {
 		t.Fatal("production token audit recorder is missing")
 	}
 	want := map[string]string{
-		"clients":       "*clients.DBClientRegistry",
-		"codes":         "*oidc.RedisAuthCodeStore",
-		"grants":        "*clients.DBGrantStore",
-		"sessions":      "*clients.DBSessionStore",
-		"revocations":   "*clients.DBRevokedJTIStore",
-		"outbox":        "*clients.DBRevocationOutbox",
-		"secret_loader": "*clients.DBSecretLoader",
-		"bff_sessions":  "*bff.RedisBFFSessionStore",
+		"clients":          "*clients.DBClientRegistry",
+		"codes":            "*oidc.RedisAuthCodeStore",
+		"grants":           "*clients.DBGrantStore",
+		"sessions":         "*clients.DBSessionStore",
+		"revocations":      "*clients.DBRevokedJTIStore",
+		"outbox":           "*clients.DBRevocationOutbox",
+		"secret_loader":    "*clients.DBSecretLoader",
+		"bff_sessions":     "*bff.RedisBFFSessionStore",
+		"recovery_handler": "oidcapi.NewRegionalRecoveryProxy",
 	}
 	for seam, concrete := range want {
 		if got := graph.implementations[seam]; got != concrete {

@@ -2,6 +2,7 @@ package mfa
 
 import (
 	"context"
+	"crypto/hmac"
 	cryptorand "crypto/rand"
 	"errors"
 	"fmt"
@@ -341,24 +342,64 @@ func (s *Service) findTOTPFactor(ctx context.Context, userID string, activated b
 // malformed code; a decryption failure surfaces as a wrapped error (a genuine
 // key/storage fault, not a wrong code).
 func (s *Service) validateAgainstFactor(ctx context.Context, userID string, factor StoredFactor, code string) error {
-	dek, region, err := s.keys.ResolveDEK(ctx, userID)
-	if err != nil {
-		return fmt.Errorf("mfa: resolve DEK: %w", err)
-	}
-	secret, err := s.decryptSecret(dek, region, factor.Secret)
+	step, err := s.matchTOTPTimeStep(ctx, userID, factor, code)
 	if err != nil {
 		return err
 	}
-	valid, err := totp.ValidateCustom(code, secret, s.now(), totp.ValidateOpts{
+	consumed, err := s.store.ConsumeTOTPTimeStep(ctx, userID, factor.ID, step)
+	if err != nil {
+		return fmt.Errorf("mfa: consume TOTP time step: %w", err)
+	}
+	if !consumed {
+		return ErrInvalidCode
+	}
+	return nil
+}
+
+// VerifyRecoveryTOTP validates an active authenticator code and returns the
+// factor and accepted time step without consuming it. The regional recovery
+// transaction consumes that step atomically with the other submitted proofs.
+func (s *Service) VerifyRecoveryTOTP(ctx context.Context, userID, code string) (string, int64, error) {
+	factor, found, err := s.findTOTPFactor(ctx, userID, true)
+	if err != nil {
+		return "", 0, err
+	}
+	if !found {
+		return "", 0, ErrNotEnrolled
+	}
+	step, err := s.matchTOTPTimeStep(ctx, userID, factor, code)
+	if err != nil {
+		return "", 0, err
+	}
+	return factor.ID, step, nil
+}
+
+func (s *Service) matchTOTPTimeStep(ctx context.Context, userID string, factor StoredFactor, code string) (int64, error) {
+	dek, region, err := s.keys.ResolveDEK(ctx, userID)
+	if err != nil {
+		return 0, fmt.Errorf("mfa: resolve DEK: %w", err)
+	}
+	secret, err := s.decryptSecret(dek, region, factor.Secret)
+	if err != nil {
+		return 0, err
+	}
+	opts := totp.ValidateOpts{
 		Period:    totpPeriod,
 		Skew:      totpSkew,
 		Digits:    totpDigits,
 		Algorithm: totpAlgorithm,
-	})
-	if err != nil || !valid {
-		return ErrInvalidCode
 	}
-	return nil
+	currentStep := s.now().Unix() / totpPeriod
+	for step := currentStep - totpSkew; step <= currentStep+totpSkew; step++ {
+		candidate, err := totp.GenerateCodeCustom(secret, time.Unix(step*totpPeriod, 0), opts)
+		if err != nil {
+			return 0, err
+		}
+		if hmac.Equal([]byte(candidate), []byte(code)) {
+			return step, nil
+		}
+	}
+	return 0, ErrInvalidCode
 }
 
 // createRecoveryCodes generates, hashes, and persists the recovery-code

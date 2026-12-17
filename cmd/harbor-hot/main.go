@@ -287,6 +287,21 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 		return oidcapi.Config{}, hotGraph{}, err
 	}
 	q := gendb.New(pool)
+	var recoveryHandler http.Handler
+	if envBool("REGIONAL_RECOVERY_ENABLED") {
+		proxyToken, err := loadMgmtHotProxyToken()
+		if err != nil || proxyToken == "" {
+			return oidcapi.Config{}, hotGraph{}, errors.New("REGIONAL_RECOVERY_ENABLED requires MGMT_HOT_PROXY_TOKEN")
+		}
+		recoveryURL := envString("REGIONAL_RECOVERY_MGMT_URL", "")
+		if err := validateProductionURL("REGIONAL_RECOVERY_MGMT_URL", recoveryURL); err != nil {
+			return oidcapi.Config{}, hotGraph{}, err
+		}
+		recoveryHandler, err = oidcapi.NewRegionalRecoveryProxy(recoveryURL, proxyToken)
+		if err != nil {
+			return oidcapi.Config{}, hotGraph{}, err
+		}
+	}
 	tokenIssuer, signingKeys, rotator, err := buildSigningStackWithProvider(ctx, pool, keyProvider, logger)
 	if err != nil {
 		return oidcapi.Config{}, hotGraph{}, err
@@ -294,6 +309,7 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 	registry := clients.NewDBClientRegistry(q).WithLogger(logger)
 	codes := clients.NewRedisAuthCodeStore(redisClient, time.Minute)
 	grants := clients.NewDBGrantStore(q)
+	accountVersions := clients.NewDBAccountSessionVersions(q)
 	sessionStore := clients.NewDBSessionStoreWithPool(q, pool)
 	outbox := clients.NewDBRevocationOutbox(q, logger)
 	revokedStore := clients.NewDBRevokedJTIStore(q)
@@ -317,11 +333,15 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 	if err != nil {
 		return oidcapi.Config{}, hotGraph{}, err
 	}
-	svc, err := oidc.NewService(oidc.ServiceConfig{Issuer: issuer, Clients: registry, Codes: codes, Tokens: tokenIssuer, Sessions: resolver, SessionStore: sessionStore, Grants: grants, Revocations: codeFamilyRevoker{sessionStore}, Outbox: outbox, Logger: logger})
+	svc, err := oidc.NewService(oidc.ServiceConfig{Issuer: issuer, Clients: registry, Codes: codes, Tokens: tokenIssuer, Sessions: resolver, SessionStore: sessionStore, Grants: grants, AccountVersions: accountVersions, Revocations: codeFamilyRevoker{sessionStore}, Outbox: outbox, Logger: logger})
 	if err != nil {
 		return oidcapi.Config{}, hotGraph{}, fmt.Errorf("harbor-hot: build OIDC service: %w", err)
 	}
-	return oidcapi.Config{UserInfoSource: deps.identifiers, Issuer: issuer, SigningAlgorithm: signingAlgorithm(), Service: svc, Keys: signingKeys, Rotator: rotator, AuditRecorder: deps.auditRecorder, RevokedJTIStore: revokedStore, RevocationFilter: filter, RevocationPublisher: redisRevocationPublisher{redisClient}, RevokedJTIChecker: revokedJTIChecker{revokedStore}, LogoutVerifier: verifier, Grants: grants, Clients: registry, SessionRevoker: sessionStore}, hotGraph{
+	recoveryImplementation := ""
+	if recoveryHandler != nil {
+		recoveryImplementation = "oidcapi.NewRegionalRecoveryProxy"
+	}
+	return oidcapi.Config{UserInfoSource: deps.identifiers, Issuer: issuer, SigningAlgorithm: signingAlgorithm(), Service: svc, Keys: signingKeys, Rotator: rotator, AuditRecorder: deps.auditRecorder, RevokedJTIStore: revokedStore, RevocationFilter: filter, RevocationPublisher: redisRevocationPublisher{redisClient}, RevokedJTIChecker: revokedJTIChecker{revokedStore}, AccountTokens: accountVersions, BusinessClientID: envString("BUSINESS_CLIENT_ID", ""), BusinessReadiness: accountVersions, BusinessEligibility: accountVersions, LogoutVerifier: verifier, Grants: grants, Clients: registry, SessionRevoker: sessionStore, RecoveryHandler: recoveryHandler}, hotGraph{
 		secretLoader:  deps.secretLoader,
 		auditRecorder: deps.auditRecorder,
 		grantStore:    deps.grantStore,
@@ -330,13 +350,14 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 		revocations: true, outboxWorker: true, jwtVerifier: true,
 		logoutVerifier: true, sessionRevoker: true,
 		implementations: map[string]string{
-			"clients":       fmt.Sprintf("%T", registry),
-			"codes":         fmt.Sprintf("%T", codes),
-			"grants":        fmt.Sprintf("%T", grants),
-			"sessions":      fmt.Sprintf("%T", sessionStore),
-			"revocations":   fmt.Sprintf("%T", revokedStore),
-			"outbox":        fmt.Sprintf("%T", outbox),
-			"secret_loader": fmt.Sprintf("%T", deps.secretLoader),
+			"clients":          fmt.Sprintf("%T", registry),
+			"codes":            fmt.Sprintf("%T", codes),
+			"grants":           fmt.Sprintf("%T", grants),
+			"sessions":         fmt.Sprintf("%T", sessionStore),
+			"revocations":      fmt.Sprintf("%T", revokedStore),
+			"outbox":           fmt.Sprintf("%T", outbox),
+			"secret_loader":    fmt.Sprintf("%T", deps.secretLoader),
+			"recovery_handler": recoveryImplementation,
 		},
 	}, nil
 }
@@ -557,6 +578,12 @@ var hotPathLimits = []endpointLimitSpec{
 	{path: "/revoke", endpoint: telemetry.EndpointRevoke, envKey: "REVOKE", defaultLimit: 120, defaultWindow: time.Minute},
 	{path: "/admin/keys/rotate", endpoint: telemetry.EndpointAdminRotate, envKey: "ADMIN_ROTATE", defaultLimit: 10, defaultWindow: time.Minute},
 	{path: "/admin/revoke-jwt", endpoint: telemetry.EndpointAdminRevoke, envKey: "ADMIN_REVOKE", defaultLimit: 10, defaultWindow: time.Minute},
+	{path: "/recovery/start", endpoint: telemetry.EndpointRecoveryStart, envKey: "RECOVERY_START", defaultLimit: 10, defaultWindow: time.Minute},
+	{path: "/recovery/status", endpoint: telemetry.EndpointRecoveryStatus, envKey: "RECOVERY_STATUS", defaultLimit: 60, defaultWindow: time.Minute},
+	{path: "/recovery/cancel-confirmation", endpoint: telemetry.EndpointRecoveryCancel, envKey: "RECOVERY_CANCEL", defaultLimit: 10, defaultWindow: time.Minute},
+	{path: "/recovery/proof", endpoint: telemetry.EndpointRecoveryProof, envKey: "RECOVERY_PROOF", defaultLimit: 10, defaultWindow: time.Minute},
+	{path: "/recovery/replacement/begin", endpoint: telemetry.EndpointRecoveryReplacement, envKey: "RECOVERY_REPLACEMENT_BEGIN", defaultLimit: 5, defaultWindow: time.Minute},
+	{path: "/recovery/replacement/finish", endpoint: telemetry.EndpointRecoveryReplacement, envKey: "RECOVERY_REPLACEMENT_FINISH", defaultLimit: 5, defaultWindow: time.Minute},
 }
 
 // buildRateLimits constructs one rate-limit middleware per hot-path endpoint.

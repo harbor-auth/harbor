@@ -138,11 +138,13 @@ func (j *JWTIssuer) Issue(ctx context.Context, p IssueParams) (IssuedTokens, err
 	}
 
 	return IssuedTokens{
-		AccessToken: accessToken,
-		IDToken:     idToken,
-		TokenType:   "Bearer",
-		ExpiresIn:   accessTokenTTLSeconds,
-		Scope:       p.Scope,
+		AccessToken:    accessToken,
+		IDToken:        idToken,
+		TokenType:      "Bearer",
+		ExpiresIn:      accessTokenTTLSeconds,
+		Scope:          p.Scope,
+		AccessTokenID:  accessTokenJTI,
+		SessionVersion: p.SessionVersion,
 	}, nil
 }
 

@@ -154,6 +154,27 @@ func TestInMemoryStore_AddCredentialAndActivateUser(t *testing.T) {
 	}
 }
 
+func TestInMemoryStore_ReplaceCredentialsForRecoveryReplacesAllKeys(t *testing.T) {
+	store := NewInMemoryStore()
+	userID := []byte("user")
+	store.PutUser(NewUser(userID, "user@example.com", "User", []gowebauthn.Credential{{ID: []byte("old-1")}, {ID: []byte("old-2")}}))
+	newCredential := gowebauthn.Credential{ID: []byte("replacement")}
+	if err := store.ReplaceCredentialsForRecovery(context.Background(), userID, newCredential); err != nil {
+		t.Fatalf("ReplaceCredentialsForRecovery: %v", err)
+	}
+	user, err := store.GetUser(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("GetUser: %v", err)
+	}
+	credentials := user.WebAuthnCredentials()
+	if len(credentials) != 1 || string(credentials[0].ID) != "replacement" {
+		t.Fatalf("credentials after recovery = %v, want only replacement", credentials)
+	}
+	if !store.RecoveryCleared(userID) {
+		t.Fatal("recovery completion was not recorded")
+	}
+}
+
 // TestInMemoryStore_AddCredentialAndActivateUser_UnknownUser confirms the
 // in-memory activation surfaces ErrUserNotFound for an unknown handle.
 func TestInMemoryStore_AddCredentialAndActivateUser_UnknownUser(t *testing.T) {

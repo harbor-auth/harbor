@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/smtp"
+	"strings"
 	"time"
 )
 
@@ -31,6 +32,18 @@ func NewSMTPMailer(addr, from, user, password string) (*SMTPMailer, error) {
 	return &SMTPMailer{Addr: addr, From: normalized, Username: user, Password: password}, nil
 }
 func (m *SMTPMailer) SendCode(ctx context.Context, to, code string) (resultErr error) {
+	body := fmt.Sprintf("Your Harbor signup code is: %s\r\n\r\nEnter this code in the browser where you started signup. It expires in 10 minutes.\r\nThis code cannot sign in to or recover an existing account.\r\nIf you did not request this, ignore this email.\r\n", code)
+	return m.SendMessage(ctx, to, "Verify your Harbor email", body)
+}
+
+// SendMessage sends a text email through the same verified-TLS SMTP
+// connection used for signup messages. Subject and destination are rejected
+// if they contain header injection characters.
+func (m *SMTPMailer) SendMessage(ctx context.Context, to, subject, textBody string) (resultErr error) {
+	to, err := NormalizeEmail(to)
+	if err != nil || subject == "" || strings.ContainsAny(subject, "\r\n") {
+		return errors.New("signup: invalid SMTP message headers")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	host, _, err := net.SplitHostPort(m.Addr)
@@ -75,7 +88,7 @@ func (m *SMTPMailer) SendCode(ctx context.Context, to, code string) (resultErr e
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(body, "From: Harbor <%s>\r\nTo: %s\r\nSubject: Verify your Harbor email\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour Harbor signup code is: %s\r\n\r\nEnter this code in the browser where you started signup. It expires in 10 minutes.\r\nThis code cannot sign in to or recover an existing account.\r\nIf you did not request this, ignore this email.\r\n", m.From, to, code)
+	_, err = fmt.Fprintf(body, "From: Harbor <%s>\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s", m.From, to, subject, textBody)
 	if err != nil {
 		return err
 	}

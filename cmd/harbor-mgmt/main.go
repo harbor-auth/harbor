@@ -42,6 +42,7 @@ import (
 	"github.com/harbor-auth/harbor/internal/telemetry"
 	"github.com/harbor-auth/harbor/internal/transporttls"
 	"github.com/harbor-auth/harbor/internal/webauthn"
+	"github.com/harbor-auth/harbor/internal/workers"
 	"github.com/harbor-auth/harbor/web"
 )
 
@@ -195,6 +196,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err != nil || len(lookupKey) != 32 {
 		return errors.New("SIGNUP_IDENTIFIER_KEY must be a stable random 32-byte hex key")
 	}
+	identifierStore.WithRecoveryLookupKey(lookupKey)
 	mailer, err := signup.NewSMTPMailer(os.Getenv("SIGNUP_SMTP_ADDR"), os.Getenv("SIGNUP_SMTP_FROM"), os.Getenv("SIGNUP_SMTP_USERNAME"), os.Getenv("SIGNUP_SMTP_PASSWORD"))
 	if err != nil {
 		return err
@@ -216,6 +218,44 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	})
 	if err != nil {
 		return fmt.Errorf("configure MFA: %w", err)
+	}
+	var regionalRecovery *mgmtapi.RegionalRecoveryProtocol
+	var regionalRecoveryProxyToken string
+	if envBool("REGIONAL_RECOVERY_ENABLED") {
+		regionalRecoveryProxyToken = os.Getenv("MGMT_HOT_PROXY_TOKEN")
+		if len(regionalRecoveryProxyToken) < 32 {
+			return errors.New("MGMT_HOT_PROXY_TOKEN must be at least 32 bytes when regional recovery is enabled")
+		}
+		cancelURL, err := validateRecoveryCancellationURL(os.Getenv("REGIONAL_RECOVERY_CANCEL_URL"))
+		if err != nil {
+			return err
+		}
+		regionalRecovery, err = mgmtapi.NewRegionalRecoveryProtocol(pool, string(reg), lookupKey)
+		if err != nil {
+			return fmt.Errorf("configure regional recovery protocol: %w", err)
+		}
+		regionalRecovery.WithRecoveryTOTPProofVerifier(mfaService).WithRecoveryCancellationURL(cancelURL).WithRecoveryRegistration(webauthnService, credentialStore).WithOwnerSettingsPasskeys(webauthnService).WithPrimaryContactEnsurer(identifierStore)
+		dispatcher, err := workers.NewEncryptedRecoveryMailDispatcher(lookupKey, mailer)
+		if err != nil {
+			return fmt.Errorf("configure recovery mail dispatcher: %w", err)
+		}
+		mailStore, err := workers.NewDBRecoveryMailStore(q, dispatcher)
+		if err != nil {
+			return fmt.Errorf("configure recovery mail store: %w", err)
+		}
+		codeScheduler, err := workers.NewDBRecoveryMailCodeScheduler(pool, lookupKey)
+		if err != nil {
+			return fmt.Errorf("configure recovery mail scheduler: %w", err)
+		}
+		mailWorker, err := workers.NewRecoveryMailWorker(mailStore, string(reg), 25)
+		if err != nil {
+			return fmt.Errorf("configure recovery mail worker: %w", err)
+		}
+		mailWorker.WithScheduler(codeScheduler)
+		go runRecoveryMailWorker(ctx, mailWorker, logger)
+		logger.Info("regional recovery enabled", "region", string(reg))
+	} else {
+		logger.Info("regional recovery disabled")
 	}
 	userLoader := clients.NewDBComplianceUserLoader(q)
 	auditRecorder := identity.NewAuditRecorder(userLoader, q, kp, crypto.NewCipher(), logger)
@@ -271,6 +311,9 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	// post-registration handoff below (first-time signup): the two entry
 	// points into the exact same enrollment-only BFF session type.
 	mgmtServer.WithEmailSignup(emailSignup).WithSignupRegion(string(reg))
+	if regionalRecovery != nil {
+		mgmtServer.WithRecoveryProtocol(regionalRecovery).WithRecoveryProxyToken(regionalRecoveryProxyToken).WithOwnerRecovery(regionalRecovery)
+	}
 	enrollmentSessionIssuer := &recoverySessionIssuer{bffSessions: bffStore, enrollmentSessions: enrollmentSessions}
 	// Shared by both PostRecoveryAcknowledge and the post-registration handoff
 	// below (lost-device recovery's own register/finish): both refresh an
@@ -290,6 +333,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		WithRecoveryStatusChecker(recoveryStatusChecker{q: q}).
 		WithRecoverySessionRefresher(recoverySessionRefresher).
 		WithEnrollmentCallerSource(bffEnrollmentCallerAdapter{}).
+		WithEnrollmentSessionStore(enrollmentSessions).
 		WithMFA(mfaService).
 		WithMFASessionStamper(bffMFASessionStamper{store: bffStore}).
 		WithMFAEnrollmentGuard(bffMFAEnrollmentGuard{store: bffStore}).
@@ -403,6 +447,8 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("configure signin handler: %w", err)
 	}
 	mux.HandleFunc("GET /signin", signinHandler.ServeSignin)
+	mux.HandleFunc("GET /recovery", signinHandler.ServeRecovery)
+	mux.HandleFunc("GET /recovery/cancel-confirmation", signinHandler.ServeRecoveryCancellation)
 	handler := bff.Middleware(bffStore)(requireSensitiveManagementStepUp(bff.NewStepUpGate(bffStore, bff.DefaultStepUpTTL), mux))
 	// REGION itself was already parsed into `reg` near the top of run(), for
 	// the cloudIntegrationEnabled block above — this just finishes binding it
@@ -501,6 +547,32 @@ func envBool(key string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func validateRecoveryCancellationURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" || u.Path != "/recovery/cancel-confirmation" {
+		return "", errors.New("REGIONAL_RECOVERY_CANCEL_URL must be an absolute HTTPS recovery cancellation URL")
+	}
+	return u.String(), nil
+}
+
+func runRecoveryMailWorker(ctx context.Context, worker *workers.RecoveryMailWorker, logger *slog.Logger) {
+	if worker == nil {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		if err := worker.RunOnce(ctx); err != nil && ctx.Err() == nil {
+			logger.WarnContext(ctx, "recovery mail worker cycle failed")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 

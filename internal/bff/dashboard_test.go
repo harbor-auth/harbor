@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -113,6 +114,67 @@ func TestNewDashboardHandler_RejectsMissingRequiredCollaborators(t *testing.T) {
 // instead of allowing a handler to survive until it can return a 503.
 func TestDashboard_NilDepsReturn503(t *testing.T) {
 	TestNewDashboardHandler_RejectsMissingRequiredCollaborators(t)
+}
+
+func TestDashboardSecurityRecoveryRequiresCallerAndRendersRecoveryChoices(t *testing.T) {
+	h := newTestDashHandler(t, &fakeDashConsentStore{}, &fakeDashSessionStore{}, &fakeDashCredStore{}, nil)
+
+	unauthenticated := httptest.NewRecorder()
+	h.GetSecurityRecovery(unauthenticated, httptest.NewRequest(http.MethodGet, "/dashboard/security", nil))
+	if unauthenticated.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", unauthenticated.Code)
+	}
+
+	rec := httptest.NewRecorder()
+	h.GetSecurityRecovery(rec, authedCtxRequest(http.MethodGet, "/dashboard/security", "user-a"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated status = %d, want 200", rec.Code)
+	}
+	for _, want := range []string{"15 minutes", "two distinct verified email addresses", "Maybe later", "fresh passkey assertion", `id="backup-email" type="email"`, `id="verify-backup"`, `id="enable-two-email"`, `/security/recovery/contact/verify`, `/security/recovery/owner/assertion/finish`, "Sign in again to see your updated recovery readiness."} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("security page missing %q", want)
+		}
+	}
+	if strings.Contains(rec.Body.String(), `href="/dashboard/security#business-title"`) {
+		t.Fatal("business recovery still links back to itself")
+	}
+}
+
+func TestRecoveryPageOffersAuthenticatorAfterReplacement(t *testing.T) {
+	content, err := os.ReadFile("../../web/templates/recovery.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(content)
+	for _, want := range []string{`id="post-recovery"`, "Add an authenticator app", "Maybe later", `return_to=%2Fsecurity%2Frecovery`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("recovery page missing post-recovery action %q", want)
+		}
+	}
+}
+
+func TestDashboardSecurityRecoveryCanonicalRouteRequiresAuthentication(t *testing.T) {
+	h := newTestDashHandler(t, &fakeDashConsentStore{}, &fakeDashSessionStore{}, &fakeDashCredStore{}, nil)
+	mux := http.NewServeMux()
+	h.Routes(mux)
+
+	for _, tc := range []struct {
+		name string
+		ctx  func(*http.Request) *http.Request
+		want int
+	}{
+		{name: "anonymous", ctx: func(r *http.Request) *http.Request { return r }, want: http.StatusUnauthorized},
+		{name: "authenticated", ctx: func(r *http.Request) *http.Request { return r.WithContext(ContextWithUserID(r.Context(), "user-a")) }, want: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.ctx(httptest.NewRequest(http.MethodGet, "/security/recovery", nil))
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("GET /security/recovery status = %d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
 }
 
 func authedCtxRequest(method, path, userID string) *http.Request {

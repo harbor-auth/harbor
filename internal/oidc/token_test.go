@@ -1,6 +1,7 @@
 package oidc
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -12,6 +13,32 @@ func validTokenReq() TokenRequest {
 		RedirectURI:  testRedirectURI,
 		ClientID:     "demo-client",
 		CodeVerifier: rfc7636Verifier,
+	}
+}
+
+func TestService_TokenRejectsAuthorizationCodeFromStaleSessionVersion(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	codes := &testOneCodeStore{}
+	code := validAuthCode(now)
+	code.Region = "EU"
+	code.SessionVersion = 4
+	if err := codes.Save(t.Context(), code); err != nil {
+		t.Fatal(err)
+	}
+	registry := NewInMemoryClientRegistry()
+	registry.Put(testClient())
+	svc := mustNewService(t, ServiceConfig{
+		Issuer: "https://eu.harbor.id", Clients: registry, Codes: codes,
+		Tokens: NewPlaceholderIssuer(), Sessions: NewStubSessionResolver("demo-subject-ppid"),
+		AccountVersions: fixedAccountVersion(5), Now: func() time.Time { return now },
+	})
+	_, terr := svc.Token(t.Context(), validTokenReq())
+	if terr == nil || terr.Code != ErrCodeInvalidGrant {
+		t.Fatalf("stale code exchange = %v, want invalid_grant", terr)
+	}
+	_, found, consumed, err := codes.Peek(t.Context(), code.Code)
+	if err != nil || !found || consumed {
+		t.Fatalf("stale code state found=%v consumed=%v err=%v; stale code must remain unconsumed", found, consumed, err)
 	}
 }
 
@@ -30,6 +57,35 @@ func validAuthCode(now time.Time) AuthCode {
 		ACR:                 "urn:harbor:ac:webauthn",
 		AMR:                 []string{"hwk", "user"},
 	}
+}
+
+type fixedAccountVersion int64
+
+func (v fixedAccountVersion) CurrentSessionVersion(context.Context, string, string) (int64, error) {
+	return int64(v), nil
+}
+
+type testOneCodeStore struct {
+	code     AuthCode
+	consumed bool
+}
+
+func (s *testOneCodeStore) Save(_ context.Context, code AuthCode) error { s.code = code; return nil }
+func (s *testOneCodeStore) Peek(_ context.Context, code string) (AuthCode, bool, bool, error) {
+	if s.code.Code != code {
+		return AuthCode{}, false, false, nil
+	}
+	return s.code, true, s.consumed, nil
+}
+func (s *testOneCodeStore) Consume(_ context.Context, code string) (ConsumeResult, error) {
+	if s.code.Code != code {
+		return ConsumeResult{Status: ConsumeNotFound}, nil
+	}
+	if s.consumed {
+		return ConsumeResult{Status: ConsumeReused, Code: s.code}, nil
+	}
+	s.consumed = true
+	return ConsumeResult{Status: ConsumeFirstUse, Code: s.code}, nil
 }
 
 func TestValidateTokenParams(t *testing.T) {
@@ -103,7 +159,7 @@ func TestValidateTokenExchange(t *testing.T) {
 // AND fires the revocation signal (docs/DESIGN.md §11.7, §3.5).
 func TestService_Token_ReuseRevokesCodeFamily(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	codes := newRedisAuthCodeStore(t)
+	codes := &testOneCodeStore{}
 	if err := codes.Save(t.Context(), validAuthCode(now)); err != nil {
 		t.Fatalf("Save: %v", err)
 	}

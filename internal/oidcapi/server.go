@@ -81,6 +81,11 @@ type Server struct {
 	// auditRecorder emits best-effort token-lifecycle audit events. May be nil
 	// (dev/test scaffold), in which case no audit events are recorded.
 	auditRecorder TokenAuditRecorder
+	// recoveryHandler delegates recovery operations to the regional browser flow.
+	// Nil keeps recovery fail-closed while the coordinated cutover is disabled.
+	recoveryHandler     http.Handler
+	businessClientID    string
+	businessEligibility BusinessEligibilityRecorder
 }
 
 // Config holds the settings needed to serve the OIDC surface.
@@ -125,7 +130,11 @@ type Config struct {
 	RevocationChannel string
 	// RevokedJTIChecker performs DB introspection on bloom filter hits for
 	// token introspection. May be nil (filter hits treated as revoked).
-	RevokedJTIChecker oidc.RevokedJTIChecker
+	RevokedJTIChecker   oidc.RevokedJTIChecker
+	AccountTokens       oidc.AccountTokenVerifier
+	BusinessClientID    string
+	BusinessReadiness   oidc.BusinessReadinessStore
+	BusinessEligibility BusinessEligibilityRecorder
 
 	// LogoutVerifier verifies an id_token_hint's signature (expiry ignored) for
 	// RP-Initiated Logout. May be nil, in which case /end_session redirects to
@@ -144,6 +153,9 @@ type Config struct {
 	// AuditRecorder records token-lifecycle events (best-effort). May be nil,
 	// in which case no audit events are emitted (dev/test scaffold).
 	AuditRecorder TokenAuditRecorder
+	// RecoveryHandler serves the browser-bound recovery API for this region.
+	// It may be nil while the recovery cutover remains disabled.
+	RecoveryHandler http.Handler
 }
 
 // New returns a Server that serves the generated OpenAPI contract. The JWKS
@@ -181,7 +193,7 @@ func New(cfg Config) *Server {
 		jwtVerifier, verifierErr = oidc.NewJWTVerifier(oidc.JWTVerifierConfig{Signers: cfg.Signers, Keys: cfg.Keys,
 			Filter: cfg.RevocationFilter, RevokedChecker: cfg.RevokedJTIChecker, ExpectedIssuer: cfg.Issuer})
 		if verifierErr == nil {
-			introspector = oidc.NewIntrospector(oidc.IntrospectConfig{Verifier: jwtVerifier, Grants: cfg.Grants, Clients: cfg.Clients})
+			introspector = oidc.NewIntrospector(oidc.IntrospectConfig{Verifier: jwtVerifier, Grants: cfg.Grants, Clients: cfg.Clients, AccountTokens: cfg.AccountTokens, BusinessClientID: cfg.BusinessClientID, BusinessReadiness: cfg.BusinessReadiness})
 		}
 	}
 	logoutVerifier := cfg.LogoutVerifier
@@ -197,28 +209,31 @@ func New(cfg Config) *Server {
 	}
 
 	return &Server{
-		userInfoSource:   cfg.UserInfoSource,
-		issuer:           cfg.Issuer,
-		svc:              cfg.Service,
-		jwksBytes:        jwksBytes,
-		keys:             cfg.Keys,
-		signingAlgorithm: openapi.OpenIDProviderMetadataIdTokenSigningAlgValuesSupported(signingAlgorithm),
-		signers:          cfg.Signers,
-		bffSessions:      cfg.BFFSessions,
-		loginURL:         parsedLoginURL,
-		bffSessionTTL:    ttl,
-		rotator:          cfg.Rotator,
-		revoked:          cfg.RevokedJTIStore,
-		filter:           cfg.RevocationFilter,
-		publisher:        cfg.RevocationPublisher,
-		revChannel:       channel,
-		introspector:     introspector,
-		jwtVerifier:      jwtVerifier,
-		logoutVerifier:   logoutVerifier,
-		grants:           cfg.Grants,
-		clients:          cfg.Clients,
-		sessionRevoker:   cfg.SessionRevoker,
-		auditRecorder:    cfg.AuditRecorder,
+		userInfoSource:      cfg.UserInfoSource,
+		issuer:              cfg.Issuer,
+		svc:                 cfg.Service,
+		jwksBytes:           jwksBytes,
+		keys:                cfg.Keys,
+		signingAlgorithm:    openapi.OpenIDProviderMetadataIdTokenSigningAlgValuesSupported(signingAlgorithm),
+		signers:             cfg.Signers,
+		bffSessions:         cfg.BFFSessions,
+		loginURL:            parsedLoginURL,
+		bffSessionTTL:       ttl,
+		rotator:             cfg.Rotator,
+		revoked:             cfg.RevokedJTIStore,
+		filter:              cfg.RevocationFilter,
+		publisher:           cfg.RevocationPublisher,
+		revChannel:          channel,
+		introspector:        introspector,
+		jwtVerifier:         jwtVerifier,
+		logoutVerifier:      logoutVerifier,
+		grants:              cfg.Grants,
+		clients:             cfg.Clients,
+		sessionRevoker:      cfg.SessionRevoker,
+		auditRecorder:       cfg.AuditRecorder,
+		recoveryHandler:     cfg.RecoveryHandler,
+		businessClientID:    cfg.BusinessClientID,
+		businessEligibility: cfg.BusinessEligibility,
 	}
 }
 
@@ -251,6 +266,42 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 func (s *Server) WriteRateLimited(w http.ResponseWriter, endpoint telemetry.EndpointName, reg region.Region) {
 	recordRateLimited(endpoint, reg)
 	writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
+}
+
+func (s *Server) serveRecovery(w http.ResponseWriter, r *http.Request) {
+	if s.recoveryHandler == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery is unavailable")
+		return
+	}
+	s.recoveryHandler.ServeHTTP(w, r)
+}
+
+func (s *Server) StartRecovery(w http.ResponseWriter, r *http.Request) {
+	s.serveRecovery(w, r)
+}
+
+func (s *Server) GetRecoveryStatus(w http.ResponseWriter, r *http.Request) {
+	s.serveRecovery(w, r)
+}
+
+func (s *Server) PreviewRecoveryCancellation(w http.ResponseWriter, r *http.Request, _ openapi.PreviewRecoveryCancellationParams) {
+	s.serveRecovery(w, r)
+}
+
+func (s *Server) ConfirmRecoveryCancellation(w http.ResponseWriter, r *http.Request) {
+	s.serveRecovery(w, r)
+}
+
+func (s *Server) VerifyRecoveryProofs(w http.ResponseWriter, r *http.Request) {
+	s.serveRecovery(w, r)
+}
+
+func (s *Server) BeginRecoveryReplacement(w http.ResponseWriter, r *http.Request) {
+	s.serveRecovery(w, r)
+}
+
+func (s *Server) FinishRecoveryReplacement(w http.ResponseWriter, r *http.Request) {
+	s.serveRecovery(w, r)
 }
 
 // EndpointRateLimit pairs an exact request path with the rate-limit middleware

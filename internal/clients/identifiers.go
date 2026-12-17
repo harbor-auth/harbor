@@ -5,11 +5,13 @@ import (
 	"errors"
 	"github.com/harbor-auth/harbor/internal/oidc"
 	"github.com/harbor-auth/harbor/internal/region"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/harbor-auth/harbor/internal/crypto"
 	"github.com/harbor-auth/harbor/internal/gen/db"
 	"github.com/harbor-auth/harbor/internal/identity"
+	"github.com/harbor-auth/harbor/internal/recoverymail"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -17,14 +19,84 @@ import (
 )
 
 type DBIdentifierStore struct {
-	pool   *pgxpool.Pool
-	q      *db.Queries
-	keys   crypto.KeyProvider
-	cipher crypto.Decryptor
+	pool              *pgxpool.Pool
+	q                 *db.Queries
+	keys              crypto.KeyProvider
+	cipher            crypto.Decryptor
+	recoveryLookupKey []byte
+}
+
+func (s *DBIdentifierStore) WithRecoveryLookupKey(key []byte) *DBIdentifierStore {
+	if len(key) == 32 {
+		s.recoveryLookupKey = append([]byte(nil), key...)
+	}
+	return s
+}
+
+// EnsurePrimaryRecoveryContact materializes the recovery-only address from
+// Harbor's already verified signup identifier. It never accepts a caller
+// supplied address and fails closed if the signup identifier is unavailable.
+func (s *DBIdentifierStore) EnsurePrimaryRecoveryContact(ctx context.Context, userID, homeRegion string) error {
+	if len(s.recoveryLookupKey) != 32 {
+		return errors.New("clients: recovery contact encryption is unavailable")
+	}
+	id, err := uuid.Parse(userID)
+	if err != nil {
+		return err
+	}
+	uid := pgtype.UUID{Bytes: id, Valid: true}
+	user, err := s.q.GetUser(ctx, uid)
+	if err != nil || user.Region != homeRegion || user.Status != "active" {
+		return errors.New("clients: verified primary contact unavailable")
+	}
+	entries, err := s.q.ListAccountIdentifiers(ctx, uid)
+	if err != nil {
+		return err
+	}
+	var hash []byte
+	for _, entry := range entries {
+		if entry.Kind == "email" && entry.Region == homeRegion && entry.VerifiedAt.Valid {
+			hash = entry.LookupHash
+			break
+		}
+	}
+	if len(hash) == 0 {
+		return errors.New("clients: verified primary contact unavailable")
+	}
+	label, err := s.AccountLabel(ctx, userID)
+	if err != nil || label == "" {
+		return errors.New("clients: verified primary contact unavailable")
+	}
+	address, err := recoverymail.Encrypt(s.recoveryLookupKey, homeRegion, recoverymail.Payload{To: label, Subject: "Harbor recovery contact", Body: "Encrypted verified signup contact."})
+	if err != nil {
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() //nolint:errcheck // best-effort rollback after commit.
+	q := db.New(tx)
+	if err = q.EnsureAccountSecurityState(ctx, db.EnsureAccountSecurityStateParams{UserID: uid, Region: homeRegion}); err != nil {
+		return err
+	}
+	contacts, err := q.ListActiveRecoveryContacts(ctx, db.ListActiveRecoveryContactsParams{UserID: uid, Region: homeRegion})
+	if err != nil {
+		return err
+	}
+	for _, contact := range contacts {
+		if contact.Role == "primary" {
+			return tx.Commit(ctx)
+		}
+	}
+	if _, err = q.CreateRecoveryContact(ctx, db.CreateRecoveryContactParams{ID: pgtype.UUID{Bytes: uuid.New(), Valid: true}, UserID: uid, Region: homeRegion, AddressHash: hash, AddressEncrypted: address, VerifiedAt: pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}, Role: "primary"}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func NewDBIdentifierStore(pool *pgxpool.Pool, keys crypto.KeyProvider, cipher crypto.Decryptor) *DBIdentifierStore {
-	return &DBIdentifierStore{pool, db.New(pool), keys, cipher}
+	return &DBIdentifierStore{pool: pool, q: db.New(pool), keys: keys, cipher: cipher}
 }
 
 func (s *DBIdentifierStore) PersistIdentifiedUser(ctx context.Context, user identity.UserRecord, identifier identity.IdentifierRecord) (resultErr error) {
@@ -66,6 +138,24 @@ func (s *DBIdentifierStore) PersistIdentifiedUser(ctx context.Context, user iden
 	}
 	if err != nil {
 		return err
+	}
+	if identifier.Kind == "email" {
+		if err := q.EnsureAccountSecurityState(ctx, db.EnsureAccountSecurityStateParams{UserID: pgtype.UUID{Bytes: id, Valid: true}, Region: user.Region}); err != nil {
+			return err
+		}
+		recoveryAddress := identifier.EncryptedValue
+		if len(s.recoveryLookupKey) == 32 {
+			recoveryAddress, err = recoverymail.Encrypt(s.recoveryLookupKey, user.Region, recoverymail.Payload{To: identifier.VerifiedValue, Subject: "Harbor recovery contact", Body: "Encrypted verified signup contact."})
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := q.CreateRecoveryContact(ctx, db.CreateRecoveryContactParams{
+			ID: pgtype.UUID{Bytes: uuid.New(), Valid: true}, UserID: pgtype.UUID{Bytes: id, Valid: true}, Region: user.Region,
+			AddressHash: identifier.LookupHash, AddressEncrypted: recoveryAddress, VerifiedAt: pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}, Role: "primary",
+		}); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

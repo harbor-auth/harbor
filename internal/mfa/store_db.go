@@ -21,6 +21,7 @@ type mfaQuerier interface {
 	CreateMFAFactor(ctx context.Context, arg db.CreateMFAFactorParams) (db.MfaFactor, error)
 	DeleteMFAFactor(ctx context.Context, id pgtype.UUID) error
 	MarkMFAFactorUsed(ctx context.Context, id pgtype.UUID) error
+	ConsumeRecoveryTOTPTimeStep(ctx context.Context, arg db.ConsumeRecoveryTOTPTimeStepParams) (int64, error)
 }
 
 // DBStore implements Store backed by the sqlc queries over Postgres. It is safe
@@ -113,6 +114,31 @@ func (s *DBStore) MarkUsed(ctx context.Context, factorID string) error {
 		return fmt.Errorf("mfa/store_db: mark used: %w", err)
 	}
 	return nil
+}
+
+func (s *DBStore) ConsumeTOTPTimeStep(ctx context.Context, userID, factorID string, timeStep int64) (bool, error) {
+	uid, err := parseUUID(userID)
+	if err != nil {
+		return false, err
+	}
+	fid, err := parseUUID(factorID)
+	if err != nil {
+		return false, err
+	}
+	factor, err := s.GetFactor(ctx, factorID)
+	if err != nil {
+		return false, err
+	}
+	if factor.UserID != userID || factor.Type != FactorTypeTOTP {
+		return false, ErrFactorNotFound
+	}
+	rows, err := s.q.ConsumeRecoveryTOTPTimeStep(ctx, db.ConsumeRecoveryTOTPTimeStepParams{
+		UserID: uid, Region: factor.Region, FactorID: fid, TimeStep: timeStep,
+	})
+	if err != nil {
+		return false, fmt.Errorf("mfa/store_db: consume TOTP time step: %w", err)
+	}
+	return rows == 1, nil
 }
 
 // rowToStoredFactor maps a sqlc MfaFactor row to the store-level StoredFactor.

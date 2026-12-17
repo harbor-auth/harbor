@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	gowebauthn "github.com/go-webauthn/webauthn/webauthn"
 	"github.com/google/uuid"
@@ -20,8 +23,10 @@ import (
 	"github.com/harbor-auth/harbor/internal/crypto"
 	"github.com/harbor-auth/harbor/internal/gen/db"
 	"github.com/harbor-auth/harbor/internal/identity"
+	"github.com/harbor-auth/harbor/internal/recoverymail"
 	"github.com/harbor-auth/harbor/internal/signup"
 	"github.com/harbor-auth/harbor/internal/webauthn"
+	"github.com/harbor-auth/harbor/internal/workers"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
@@ -90,7 +95,7 @@ func TestEmailSignupIntegration(t *testing.T) {
 	q := db.New(pool)
 	keys := crypto.NewUserKeyProvider(crypto.NewKMSKeyProvider(crypto.NewFakeKMSClient(),
 		crypto.NewStaticKEKResolver(map[string]string{"EU": "signup-integration-eu"})), nil)
-	identifiers := clients.NewDBIdentifierStore(pool, keys, crypto.NewCipher())
+	identifiers := clients.NewDBIdentifierStore(pool, keys, crypto.NewCipher()).WithRecoveryLookupKey(bytes.Repeat([]byte{3}, 32))
 	enroller := identity.NewEnroller(keys, crypto.NewCipher(), clients.NewDBUserPersister(q))
 	mail := &integrationMail{}
 	flow, err := signup.New(signup.NewRedisChallenges(rc), mail, keys, bytes.Repeat([]byte{3}, 32), enroller, identifiers)
@@ -125,6 +130,19 @@ func TestEmailSignupIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	uid := pgtype.UUID{Bytes: uuid.MustParse(result.UserID), Valid: true}
+	contacts, err := q.ListActiveRecoveryContacts(ctx, db.ListActiveRecoveryContactsParams{UserID: uid, Region: "EU"})
+	if err != nil || len(contacts) != 1 || contacts[0].Role != "primary" {
+		t.Fatalf("verified signup recovery contact: %+v %v", contacts, err)
+	}
+	primary, err := recoverymail.Decrypt(bytes.Repeat([]byte{3}, 32), "EU", contacts[0].AddressEncrypted)
+	if err != nil || primary.To != email {
+		t.Fatalf("primary recovery address encryption: %+v %v", primary, err)
+	}
+	security, err := q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: uid, Region: "EU"})
+	if err != nil || security.RecoveryPolicy != "email" {
+		t.Fatalf("signup recovery policy: %+v %v", security, err)
+	}
+
 	handle := uid.Bytes[:]
 	user, err := webauthn.NewDBStore(q).WithAccountLabels(identifiers).GetUser(ctx, handle)
 	if err != nil || user.WebAuthnName() != email || !user.RecoveryRequired() {
@@ -249,6 +267,304 @@ func TestEmailSignupIntegration(t *testing.T) {
 		} else if replaceErr != nil || replacement.UserID == old.UserID {
 			t.Fatalf("neither race contender won: activation=%v replacement=%v", activationErr, replaceErr)
 		}
+	}
+	ownerEmail := "owner-" + uuid.NewString() + "@example.com"
+	ownerBody, err := json.Marshal(map[string]string{"email": ownerEmail, "region": "EU"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerStart := signupRequest(s, "/enroll", string(ownerBody))
+	if ownerStart.Code != 202 {
+		t.Fatalf("owner signup start: %d %s", ownerStart.Code, ownerStart.Body)
+	}
+	ownerDone := signupRequest(s, "/enroll/verify", `{"code":"`+mail.code+`"}`, ownerStart.Result().Cookies()[0])
+	if ownerDone.Code != 201 {
+		t.Fatalf("owner signup verify: %d %s", ownerDone.Code, ownerDone.Body)
+	}
+	var ownerResult enrollResponse
+	if err = json.Unmarshal(ownerDone.Body.Bytes(), &ownerResult); err != nil {
+		t.Fatal(err)
+	}
+	ownerUID := pgtype.UUID{Bytes: uuid.MustParse(ownerResult.UserID), Valid: true}
+	// This account is active after its first passkey ceremony.
+	if _, err = pool.Exec(ctx, `UPDATE users SET status='active' WHERE id=$1`, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	ownerProtocol, err := NewRegionalRecoveryProtocol(pool, "EU", bytes.Repeat([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerProtocol.WithPrimaryContactEnsurer(identifiers)
+	_, signingKey, passkeyID, passkeyPublicKey, err := forgeRuntimeRecoveryCredential("example.test", "https://example.test", "settings-credential")
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentialStore = webauthn.NewDBStore(q).WithPool(pool)
+	if err = credentialStore.AddCredential(ctx, ownerUID.Bytes[:], gowebauthn.Credential{ID: passkeyID, PublicKey: passkeyPublicKey, Authenticator: gowebauthn.Authenticator{AAGUID: make([]byte, 16)}}); err != nil {
+		t.Fatalf("install test passkey: %v", err)
+	}
+	passkeySessions := webauthn.NewRedisSessionStore(rc, 5*time.Minute)
+	passkeyService, err := webauthn.NewService(webauthn.Config{RPID: "example.test", RPDisplayName: "Harbor", RPOrigins: []string{"https://example.test"}}, credentialStore, passkeySessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerProtocol.WithOwnerSettingsPasskeys(passkeyService)
+	ownerServer, err := New(enroller, sessions, &fakeClientReg{}, testRegBaseURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerServer.WithOwnerRecovery(ownerProtocol).WithCallerSource(fakeCallerSessionSource{fakeCallerSource: fakeCallerSource{userID: ownerResult.UserID}, sessionID: "owner-session"})
+	ownerMux := http.NewServeMux()
+	ownerServer.Routes(ownerMux)
+	ownerHTTP := httptest.NewServer(ownerMux)
+	defer ownerHTTP.Close()
+	callOwner := func(mux *http.ServeMux, path string, body []byte, cookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://example.test"+path, bytes.NewReader(body))
+		req.Host = "example.test"
+		req.Header.Set("Origin", "https://example.test")
+		req.Header.Set("Content-Type", "application/json")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	backupAddress := "backup-" + uuid.NewString() + "@example.com"
+	addressBody, err := json.Marshal(map[string]string{"address": backupAddress})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addressResponse := callOwner(ownerMux, "/security/recovery/contact", addressBody, nil)
+	if addressResponse.Code != http.StatusAccepted {
+		t.Fatalf("start second address: %d %s", addressResponse.Code, addressResponse.Body)
+	}
+	var challenge struct {
+		ID string `json:"challenge_id"`
+	}
+	if err = json.Unmarshal(addressResponse.Body.Bytes(), &challenge); err != nil {
+		t.Fatal(err)
+	}
+	mailCapture := &runtimeRecoveryMailCapture{}
+	dispatcher, err := workers.NewEncryptedRecoveryMailDispatcher(bytes.Repeat([]byte{3}, 32), mailCapture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailStore, err := workers.NewDBRecoveryMailStore(q, dispatcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := workers.NewRecoveryMailWorker(mailStore, "EU", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = worker.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	codeMatch := regexp.MustCompile(`\b([0-9]{8})\b`).FindStringSubmatch(mailCapture.body)
+	if mailCapture.count != 1 || mailCapture.to == email || len(codeMatch) != 2 {
+		t.Fatalf("verification mail not delivered to second inbox: %+v", mailCapture)
+	}
+	verifyBody, err := json.Marshal(map[string]string{"challenge_id": challenge.ID, "code": codeMatch[1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyResponse := callOwner(ownerMux, "/security/recovery/contact/verify", verifyBody, nil)
+	if verifyResponse.Code != http.StatusOK {
+		t.Fatalf("verify second address: %d %s", verifyResponse.Code, verifyResponse.Body)
+	}
+	contacts, err = q.ListActiveRecoveryContacts(ctx, db.ListActiveRecoveryContactsParams{UserID: ownerUID, Region: "EU"})
+	if err != nil || len(contacts) != 1 {
+		t.Fatalf("verified address became active before passkey confirmation: %+v %v", contacts, err)
+	}
+	security, err = q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: ownerUID, Region: "EU"})
+	if err != nil || security.RecoveryPolicy != "email" {
+		t.Fatalf("address verification changed owner policy: %+v %v", security, err)
+	}
+	replayResponse := callOwner(ownerMux, "/security/recovery/contact/verify", verifyBody, nil)
+	if replayResponse.Code == http.StatusOK {
+		t.Fatal("second inbox challenge replay succeeded")
+	}
+	intentBody, err := json.Marshal(map[string]string{"challenge_id": challenge.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ineligible := callOwner(ownerMux, "/security/recovery/owner/assertion/begin", intentBody, nil)
+	if ineligible.Code != http.StatusForbidden {
+		t.Fatalf("ineligible owner confirmation = %d, want 403: %s", ineligible.Code, ineligible.Body)
+	}
+	clientID := "owner-settings-business-client"
+	if _, err = pool.Exec(ctx, `INSERT INTO relying_parties(client_id,name,sector_id,token_format) VALUES($1,'Owner settings test','owner-settings','jwt')`, clientID); err != nil {
+		t.Fatal(err)
+	}
+	tokens := clients.NewDBAccountSessionVersions(q)
+	oldVersion, err := tokens.CurrentSessionVersion(ctx, ownerResult.UserID, "EU")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tokens.BindAccessToken(ctx, "old-owner-token", ownerResult.UserID, "EU", clientID, oldVersion, time.Now().Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := tokens.RecordBusinessEligibility(ctx, "old-owner-token", clientID, "EU", true); err != nil || !ok {
+		t.Fatalf("record current owner eligibility: %v %v", ok, err)
+	}
+	beginAssertion := func() *httptest.ResponseRecorder {
+		return callOwner(ownerMux, "/security/recovery/owner/assertion/begin", intentBody, nil)
+	}
+	assertionFinishBody := func(begin *httptest.ResponseRecorder, count uint32) ([]byte, *http.Cookie, string) {
+		var result struct {
+			IntentID string `json:"intent_id"`
+			Options  struct {
+				PublicKey struct {
+					Challenge string `json:"challenge"`
+				} `json:"publicKey"`
+			} `json:"options"`
+		}
+		if e := json.Unmarshal(begin.Body.Bytes(), &result); e != nil {
+			t.Fatal(e)
+		}
+		var assertion []byte
+		assertion, e := forgeRuntimeRecoveryAssertion("example.test", "https://example.test", result.Options.PublicKey.Challenge, passkeyID, ownerUID.Bytes[:], signingKey, count)
+		if e != nil {
+			t.Fatal(e)
+		}
+		body, e := json.Marshal(map[string]any{"intent_id": result.IntentID, "assertion": json.RawMessage(assertion)})
+		if e != nil {
+			t.Fatal(e)
+		}
+		var cookie *http.Cookie
+		for _, c := range begin.Result().Cookies() {
+			if c.Name == ownerSettingsAssertionCookie {
+				cookie = c
+			}
+		}
+		if cookie == nil {
+			t.Fatal("assertion begin omitted binding cookie")
+		}
+		return body, cookie, result.IntentID
+	}
+	staleBegin := beginAssertion()
+	if staleBegin.Code != http.StatusOK {
+		t.Fatalf("stale test assertion begin: %d %s", staleBegin.Code, staleBegin.Body)
+	}
+	staleBody, staleCookie, _ := assertionFinishBody(staleBegin, 1)
+	staleServer, err := New(enroller, sessions, &fakeClientReg{}, testRegBaseURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleServer.WithOwnerRecovery(ownerProtocol).WithCallerSource(fakeCallerSessionSource{fakeCallerSource: fakeCallerSource{userID: ownerResult.UserID}, sessionID: "stale-owner-session"})
+	staleMux := http.NewServeMux()
+	staleServer.Routes(staleMux)
+	staleFinish := callOwner(staleMux, "/security/recovery/owner/assertion/finish", staleBody, staleCookie)
+	if staleFinish.Code != http.StatusConflict {
+		t.Fatalf("stale session confirmation = %d, want 409: %s", staleFinish.Code, staleFinish.Body)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "old-owner-token", clientID, "EU"); err != nil || ready {
+		t.Fatalf("stale/ineligible account reported ready before confirm: %v %v", ready, err)
+	}
+	confirmBegin := beginAssertion()
+	if confirmBegin.Code != http.StatusOK {
+		t.Fatalf("fresh assertion begin: %d %s", confirmBegin.Code, confirmBegin.Body)
+	}
+	confirmBody, confirmCookie, _ := assertionFinishBody(confirmBegin, 2)
+	confirmed := callOwner(ownerMux, "/security/recovery/owner/assertion/finish", confirmBody, confirmCookie)
+	if confirmed.Code != http.StatusOK {
+		t.Fatalf("signed owner confirmation: %d %s", confirmed.Code, confirmed.Body)
+	}
+	if err = worker.RunOnce(ctx); err != nil {
+		t.Fatalf("deliver owner-change notices: %v", err)
+	}
+	if mailCapture.count != 3 || !containsString(mailCapture.recipients, ownerEmail) || !containsString(mailCapture.recipients, backupAddress) {
+		t.Fatalf("previous contacts were not both notified: %+v", mailCapture.recipients)
+	}
+	contacts, err = q.ListActiveRecoveryContacts(ctx, db.ListActiveRecoveryContactsParams{UserID: ownerUID, Region: "EU"})
+	if err != nil || len(contacts) != 2 {
+		t.Fatalf("confirmed contacts: %+v %v", contacts, err)
+	}
+	var foundBackup bool
+	for _, contact := range contacts {
+		if contact.Role == "backup" {
+			decoded, e := recoverymail.Decrypt(bytes.Repeat([]byte{3}, 32), "EU", contact.AddressEncrypted)
+			if e != nil || decoded.To != backupAddress {
+				t.Fatalf("persisted second address mismatch: %+v %v", decoded, e)
+			}
+			foundBackup = true
+		}
+	}
+	if !foundBackup {
+		t.Fatal("second inbox contact was not persisted")
+	}
+	security, err = q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: ownerUID, Region: "EU"})
+	if err != nil || security.RecoveryPolicy != "business_two_email" || !security.BusinessProtected {
+		t.Fatalf("owner policy not committed: %+v %v", security, err)
+	}
+	if current, err := tokens.IsAccountTokenCurrent(ctx, "old-owner-token", ownerResult.UserID, "EU", clientID); err != nil || current {
+		t.Fatalf("old token survived settings change: %v %v", current, err)
+	}
+	newVersion, err := tokens.CurrentSessionVersion(ctx, ownerResult.UserID, "EU")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tokens.BindAccessToken(ctx, "new-owner-token", ownerResult.UserID, "EU", clientID, newVersion, time.Now().Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := tokens.RecordBusinessEligibility(ctx, "new-owner-token", clientID, "EU", true); err != nil || !ok {
+		t.Fatalf("record fresh owner eligibility: %v %v", ok, err)
+	}
+	if current, err := tokens.IsAccountTokenCurrent(ctx, "new-owner-token", ownerResult.UserID, "EU", clientID); err != nil || !current {
+		t.Fatalf("fresh token is stale: %v %v", current, err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || !ready {
+		t.Fatalf("fresh eligible session business_ready = %v, %v", ready, err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE recovery_contacts SET active=false WHERE user_id=$1 AND region='EU' AND role='backup'`, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || ready {
+		t.Fatalf("a single sign-in passkey qualified as a spare: %v %v", ready, err)
+	}
+	totpID := uuid.New()
+	if _, err = pool.Exec(ctx, `INSERT INTO mfa_factors(id,user_id,region,type,secret) VALUES($1,$2,'EU','totp',decode('01','hex'))`, totpID, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	security, err = q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: ownerUID, Region: "EU"})
+	if err != nil || security.RecoveryPolicy != "business_two_email" {
+		t.Fatalf("adding an authenticator changed the two-email opt-in: %+v %v", security, err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || !ready {
+		t.Fatalf("confirmed authenticator did not qualify as a backup: %v %v", ready, err)
+	}
+	if _, err = pool.Exec(ctx, `DELETE FROM mfa_factors WHERE id=$1`, totpID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || ready {
+		t.Fatalf("exhausted backup factors still qualified: %v %v", ready, err)
+	}
+	savedCodeID := uuid.New()
+	if _, err = pool.Exec(ctx, `INSERT INTO recovery_codes(id,user_id,code_hash,salt) VALUES($1,$2,decode(repeat('01',32),'hex'),decode(repeat('02',16),'hex'))`, savedCodeID, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || !ready {
+		t.Fatalf("unused saved recovery code did not qualify: %v %v", ready, err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE recovery_codes SET used_at=now() WHERE id=$1`, savedCodeID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || ready {
+		t.Fatalf("exhausted saved recovery code still qualified: %v %v", ready, err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE recovery_contacts SET active=true WHERE user_id=$1 AND region='EU' AND role='backup'`, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE account_security_state SET session_version=session_version+1 WHERE user_id=$1 AND region='EU'`, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || ready {
+		t.Fatalf("stale session remained business-ready: %v %v", ready, err)
+	}
+	replayConfirm := callOwner(ownerMux, "/security/recovery/owner/assertion/finish", confirmBody, confirmCookie)
+	if replayConfirm.Code == http.StatusOK {
+		t.Fatal("replayed signed confirmation succeeded")
 	}
 	// Rollback is executable after the application has stopped using identifiers.
 	down, err := os.ReadFile("../../db/migrations/0023_account_identifiers.down.sql")

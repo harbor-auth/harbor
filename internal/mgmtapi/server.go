@@ -96,6 +96,11 @@ type Server struct {
 	// recoveryCeremonies bridges POST /recovery/begin and POST /recovery/complete.
 	// Nil puts both endpoints into a 503 state.
 	recoveryCeremonies RecoveryCeremonyStore
+	// recoveryProtocol implements the browser-bound recovery lifecycle. It is
+	// deliberately separate from the legacy recovery-code verifier so callers
+	// cannot mint a signup session by proving one saved code.
+	recoveryProtocol RecoveryProtocol
+	ownerRecovery    *RegionalRecoveryProtocol
 	// scopedSessions establishes the enrollment-only session on a successful
 	// POST /recovery/complete. Nil skips the cookie (dev-scaffold mode).
 	scopedSessions ScopedSessionIssuer
@@ -110,7 +115,8 @@ type Server struct {
 	recoveryAudit RecoveryAuditLogger
 	// recoveryLimiter, when non-nil, gates the recovery endpoints. Nil disables
 	// rate limiting.
-	recoveryLimiter RecoveryRateLimiter
+	recoveryLimiter    RecoveryRateLimiter
+	recoveryProxyToken string
 	// recoveryRequirementClearer, when non-nil, backs POST /recovery/acknowledge:
 	// it flips a user's recovery_required flag to false. Nil puts that endpoint
 	// into a 503 state.
@@ -131,6 +137,7 @@ type Server struct {
 	// /recovery/codes and POST /recovery/acknowledge via recoverySessionCaller.
 	// Nil leaves those two endpoints reachable only by full-scope sessions.
 	enrollmentCallerSource CallerSource
+	enrollmentSessions     EnrollmentSessionStore
 
 	// mfa, when non-nil, backs the /mfa/* endpoints (TOTP enrollment,
 	// activation, step-up verification, recovery-code redemption, and factor
@@ -292,6 +299,25 @@ func (s *Server) WithRecovery(codes RecoveryCodeGenerator, store RecoveryCodeSto
 	return s
 }
 
+// WithRecoveryProtocol attaches the transactional browser recovery flow.
+func (s *Server) WithRecoveryProtocol(protocol RecoveryProtocol) *Server {
+	s.recoveryProtocol = protocol
+	return s
+}
+
+// WithOwnerRecovery attaches the region-local owner settings protocol.
+func (s *Server) WithOwnerRecovery(protocol *RegionalRecoveryProtocol) *Server {
+	s.ownerRecovery = protocol
+	return s
+}
+
+// WithRecoveryProxyToken restricts the public regional recovery contract to
+// calls forwarded by harbor-hot. Empty is retained for isolated unit tests.
+func (s *Server) WithRecoveryProxyToken(token string) *Server {
+	s.recoveryProxyToken = token
+	return s
+}
+
 // WithScopedSessionIssuer attaches the issuer that establishes the scoped
 // enrollment-only session on a successful POST /recovery/complete. A nil issuer
 // skips the cookie. Returns s for chaining.
@@ -361,6 +387,15 @@ func (s *Server) WithEnrollmentCallerSource(src CallerSource) *Server {
 	return s
 }
 
+// WithEnrollmentSessionStore lets recovery acknowledgements distinguish the
+// first-passkey signup handoff from the legacy recovery handoff. Recovery
+// sessions must never clear the signup gate or promote themselves to a full
+// BFF session.
+func (s *Server) WithEnrollmentSessionStore(store EnrollmentSessionStore) *Server {
+	s.enrollmentSessions = store
+	return s
+}
+
 // WithMFA wires the TOTP second-factor endpoints (POST /mfa/enroll,
 // /mfa/activate, /mfa/verify, /mfa/verify-recovery; GET /mfa/factors; DELETE
 // /mfa/factors/{id}). A nil service puts those routes into a 503 state. Returns
@@ -412,9 +447,20 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /byo-domains/{domain}/dns-status", s.GetBYODomainDNSStatus)
 	mux.HandleFunc("DELETE /byo-domains/{domain}", s.DeleteBYODomain)
 	mux.HandleFunc("POST /recovery/codes", s.PostRecoveryCodes)
-	mux.HandleFunc("POST /recovery/begin", s.PostRecoveryBegin)
-	mux.HandleFunc("POST /recovery/complete", s.PostRecoveryComplete)
+	mux.HandleFunc("POST /recovery/begin", s.PostLegacyRecoveryGone)
+	mux.HandleFunc("POST /recovery/complete", s.PostLegacyRecoveryGone)
+	mux.HandleFunc("POST /recovery/start", s.PostRecoveryStart)
+	mux.HandleFunc("GET /recovery/status", s.GetRecoveryStatus)
+	mux.HandleFunc("POST /recovery/cancel-confirmation", s.PostRecoveryCancelConfirmation)
+	mux.HandleFunc("POST /recovery/proof", s.PostRecoveryProof)
+	mux.HandleFunc("POST /recovery/replacement/begin", s.PostRecoveryReplacementBegin)
+	mux.HandleFunc("POST /recovery/replacement/finish", s.PostRecoveryReplacementFinish)
 	mux.HandleFunc("POST /recovery/acknowledge", s.PostRecoveryAcknowledge)
+	mux.HandleFunc("GET /security/recovery/state", s.GetOwnerRecoveryState)
+	mux.HandleFunc("POST /security/recovery/contact", s.PostOwnerRecoveryContact)
+	mux.HandleFunc("POST /security/recovery/contact/verify", s.PostOwnerRecoveryContactVerify)
+	mux.HandleFunc("POST /security/recovery/owner/assertion/begin", s.PostOwnerRecoveryAssertionBegin)
+	mux.HandleFunc("POST /security/recovery/owner/assertion/finish", s.PostOwnerRecoveryAssertionFinish)
 	mux.HandleFunc("GET /recovery/factors", s.ListCredentialsByUser)
 	mux.HandleFunc("POST /mfa/enroll", s.PostMFAEnroll)
 	mux.HandleFunc("POST /mfa/activate", s.PostMFAActivate)

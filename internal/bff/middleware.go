@@ -19,6 +19,8 @@ type sessionScopeKey struct{}
 // recoveryRequiredKey is the context key for the recovery_required flag.
 type recoveryRequiredKey struct{}
 
+type recoveryEnrollmentKey struct{}
+
 type sessionIDKey struct{}
 
 // SessionIDFromContext returns the opaque BFF request/session identifier that
@@ -57,6 +59,15 @@ func RecoveryRequiredFromContext(ctx context.Context) bool {
 		return false
 	}
 	return v.(bool)
+}
+
+func ContextWithRecoveryEnrollment(ctx context.Context, recovery bool) context.Context {
+	return context.WithValue(ctx, recoveryEnrollmentKey{}, recovery)
+}
+
+func RecoveryEnrollmentFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(recoveryEnrollmentKey{}).(bool)
+	return v
 }
 
 // Middleware returns an HTTP middleware that authenticates requests using the
@@ -105,6 +116,7 @@ func Middleware(store BFFSessionStore) func(http.Handler) http.Handler {
 			ctx = context.WithValue(ctx, sessionIDKey{}, requestID)
 			ctx = ContextWithSessionScope(ctx, session.SessionScope)
 			ctx = ContextWithRecoveryRequired(ctx, session.RecoveryRequired)
+			ctx = ContextWithRecoveryEnrollment(ctx, session.RecoveryEnrollment)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

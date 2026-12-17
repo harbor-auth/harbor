@@ -43,6 +43,35 @@ func issueTestAccessToken(t *testing.T, signer crypto.Signer, clientID string) s
 	return tokens.AccessToken
 }
 
+type accountTokenVerifierFunc func(context.Context, string, string, string, string, int64) (bool, error)
+
+func (f accountTokenVerifierFunc) IsAccountTokenCurrent(ctx context.Context, tokenID, userID, region, clientID string) (bool, error) {
+	return f(ctx, tokenID, userID, region, clientID, 0)
+}
+
+func TestIntrospectRequiresCurrentRegionalAccountTokenBinding(t *testing.T) {
+	signer := newTestSigner(t)
+	issuer := NewJWTIssuer(JWTIssuerConfig{Signer: signer, Now: fixedNow})
+	tokens, err := issuer.Issue(t.Context(), IssueParams{Issuer: "https://eu.harbor.id", Subject: "ppid-test-user", GrantID: "grant-00000001", ClientID: "demo-client", Scope: "openid profile", SessionVersion: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	intro := testIntrospector(t, signer, func(cfg *IntrospectConfig) {
+		cfg.AccountTokens = accountTokenVerifierFunc(func(_ context.Context, tokenID, userID, region, clientID string, version int64) (bool, error) {
+			called = true
+			if tokenID != tokens.AccessTokenID || userID != "user-1" || region != "EU" || clientID != "demo-client" || version != 0 {
+				t.Fatalf("binding lookup got (%q,%q,%q,%q,%d)", tokenID, userID, region, clientID, version)
+			}
+			return false, nil
+		})
+	})
+	resp := intro.Introspect(t.Context(), IntrospectRequest{Token: tokens.AccessToken, ClientID: "demo-client"})
+	if !called || resp.Active {
+		t.Fatalf("current binding rejected: called=%v response=%+v", called, resp)
+	}
+}
+
 // TestIntrospectValidToken verifies that a valid token returns active + claims.
 func TestIntrospectValidToken(t *testing.T) {
 	signer := newTestSigner(t)

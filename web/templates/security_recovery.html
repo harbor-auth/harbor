@@ -1,0 +1,100 @@
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Security &amp; Recovery — Harbor</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5;color:#111;min-height:100vh}
+.nav{background:#1a1a2e;color:#fff;padding:1rem 2rem;display:flex;align-items:center;gap:1rem}.nav h1{font-size:1.1rem;font-weight:600}.nav a{color:#a0c4ff;text-decoration:none;font-size:.875rem}
+.container{max-width:760px;margin:2rem auto;padding:0 1.5rem}.crumb{font-size:.85rem;color:#666;margin-bottom:1rem}.crumb a{color:#2563eb;text-decoration:none}
+.card{background:#fff;border-radius:8px;padding:1.5rem;margin-bottom:1rem;box-shadow:0 1px 3px rgba(0,0,0,.08)}h2{font-size:1.35rem;margin-bottom:.6rem}h3{font-size:1rem;margin-bottom:.5rem}p{color:#444;line-height:1.6;margin:.5rem 0}.notice{background:#eef4ff;border:1px solid #bcd4ff;border-radius:6px;padding:.9rem 1rem;margin:1rem 0;color:#173a70}.option{display:flex;gap:.7rem;align-items:flex-start;margin:.8rem 0}.option input{margin-top:.25rem}.button{display:inline-block;background:#1a1a2e;color:white;border:0;border-radius:6px;padding:.7rem 1rem;font-weight:600;text-decoration:none;cursor:pointer}.secondary{background:#e5e7eb;color:#111}.actions{display:flex;gap:.7rem;flex-wrap:wrap;margin-top:1rem}.setup{margin-top:1rem;padding:1rem;background:#f8fafc;border:1px solid #e5e7eb;border-radius:6px}.codes{font-family:monospace;overflow-wrap:anywhere}button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #7aa7ff;outline-offset:2px}
+</style>
+</head>
+<body>
+<nav class="nav"><h1>⚓ Harbor</h1><span style="flex:1"></span><a href="/dashboard">← Dashboard</a></nav>
+<main class="container">
+  <p class="crumb"><a href="/dashboard">Dashboard</a> › Security &amp; Recovery</p>
+  <section class="card">
+    <h2>Recovery settings</h2>
+    <p>Keep a passkey for everyday sign-in. If you lose every passkey, email recovery has a security wait of at least 15 minutes after Harbor accepts the alert email.</p>
+    <div class="notice"><strong>Skip the wait:</strong> an authenticator app plus either your email or a saved recovery code can recover your account immediately. A spare passkey and saved recovery codes are useful backups too.</div>
+    <h3>Personal recovery</h3>
+    <p>Email recovery is available by default. You can add another recovery method to use a protected two-proof recovery path. Harbor verifies a new recovery address before it can be used, and it is kept separate from sign-in and app contact details.</p>
+    <div class="actions"><button class="button" type="button" id="add-app">Add an authenticator app</button><a class="button secondary" href="/signup/recovery">Manage saved recovery codes</a></div>
+    <div class="setup" id="app-setup" hidden>
+      <h3>Connect your authenticator app</h3>
+      <p>Open the setup link in your authenticator app, or enter this key manually:</p>
+      <p><a id="provisioning-link" href="#">Open authenticator app</a></p>
+      <p class="codes" id="setup-secret"></p>
+      <p id="setup-codes" hidden></p>
+      <label for="app-code">Enter the current 6-digit code to confirm</label>
+      <input id="app-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
+      <p id="app-status" role="status" aria-live="polite"></p>
+      <div class="actions"><button class="button" id="confirm-app" type="button">Confirm authenticator</button><button class="button secondary" id="skip-app" type="button">Maybe later</button></div>
+    </div>
+  </section>
+  <section class="card" aria-labelledby="business-title">
+    <h2 id="business-title">Business owner protection</h2>
+    <p>If you manage a Harbor Cloud organization, you can opt in to recovery using two distinct verified email addresses. Harbor alerts both addresses and waits at least 15 minutes after it accepts both alerts. Recovery then requires both separate codes; a single inbox is never enough.</p>
+    <p>Choose inboxes you can access independently. An authenticator app together with either inbox skips the wait. Adding an app keeps the two-email option enabled.</p>
+    <p id="owner-state" role="status" aria-live="polite">Loading your recovery settings…</p>
+    <div class="setup" id="owner-setup" hidden>
+      <label for="backup-email">Second recovery email</label>
+      <input id="backup-email" type="email" autocomplete="email" maxlength="254" required>
+      <button class="button" type="button" id="send-backup-code">Send verification code</button>
+      <div id="backup-verify" hidden>
+        <label for="backup-code">Code sent to the second email</label>
+        <input id="backup-code" inputmode="numeric" autocomplete="one-time-code" maxlength="8">
+        <button class="button" type="button" id="verify-backup">Verify address</button>
+      </div>
+      <p id="owner-error" role="status" aria-live="polite"></p>
+      <button class="button" type="button" id="enable-two-email" hidden>Confirm two-email recovery with passkey</button>
+    </div>
+    <p id="owner-ineligible" hidden>Business owner setup is not currently available for this account. You can continue using Harbor Cloud and return to Security after owner eligibility is confirmed.</p>
+    <p id="maybe-later">Maybe later keeps your current recovery policy and business access unchanged. You can return to this page any time.</p>
+    <button class="button secondary" type="button" id="owner-maybe-later" hidden>Maybe later</button>
+    <button class="button secondary" type="button" id="owner-return" hidden>Return to owner recovery setup</button>
+  </section>
+  <section class="card">
+    <h3>Changes need a fresh passkey check</h3>
+    <p>Changing a recovery policy, adding or removing a recovery address, rotating saved codes, or removing a passkey requires a fresh passkey assertion. Review the change and confirm it with your passkey when prompted.</p>
+  </section>
+</main>
+<script>
+(function(){
+  "use strict";
+  var panel=document.getElementById("app-setup"), status=document.getElementById("app-status"), secret=document.getElementById("setup-secret"), link=document.getElementById("provisioning-link"), code=document.getElementById("app-code");
+  function request(path,body){return fetch(path,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});}
+  document.getElementById("add-app").addEventListener("click",async function(){
+    this.disabled=true; status.textContent="Starting authenticator setup…";
+    try { var response=await request("/mfa/enroll",{}); if(!response.ok)throw Error(); var data=await response.json(); secret.textContent=data.secret; link.href=data.provisioning_uri; panel.hidden=false; status.textContent="Save the authenticator's separate backup codes somewhere safe."; }
+    catch(e){status.textContent="We couldn't start authenticator setup. Try again after a fresh sign-in.";this.disabled=false;}
+  });
+  document.getElementById("confirm-app").addEventListener("click",async function(){
+    this.disabled=true; try {var response=await request("/mfa/activate",{code:code.value.trim()});if(!response.ok)throw Error();status.textContent="Authenticator enabled. It can be paired with either email inbox to skip the recovery wait.";document.getElementById("add-app").disabled=false;this.hidden=true;}
+    catch(e){status.textContent="That code couldn't be verified. Check your authenticator and try again.";this.disabled=false;}
+  });
+  document.getElementById("skip-app").addEventListener("click",function(){panel.hidden=true;document.getElementById("add-app").disabled=false;});
+  var ownerState=document.getElementById("owner-state"), ownerSetup=document.getElementById("owner-setup"), ownerError=document.getElementById("owner-error"), challengeId="";
+  function decode64(value){var s=value.replace(/-/g,"+").replace(/_/g,"/");while(s.length%4)s+="=";return Uint8Array.from(atob(s),function(c){return c.charCodeAt(0);});}
+  function encode64(value){return btoa(String.fromCharCode.apply(null,new Uint8Array(value))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/g,"");}
+  function assertionJSON(credential){var r=credential.response;return {id:credential.id,rawId:encode64(credential.rawId),type:credential.type,response:{authenticatorData:encode64(r.authenticatorData),clientDataJSON:encode64(r.clientDataJSON),signature:encode64(r.signature),userHandle:r.userHandle?encode64(r.userHandle):null}};}
+  function loadOwnerState(){return fetch("/security/recovery/state",{credentials:"same-origin",cache:"no-store"}).then(function(r){if(!r.ok)throw Error();return r.json();}).then(function(s){
+    if(s.policy==="business_two_email"){ownerState.textContent="Two-email business recovery is enabled.";return;}
+    if(!s.owner_eligible){document.getElementById("owner-ineligible").hidden=false;ownerState.textContent="Your current business owner eligibility is not available.";return;}
+    ownerSetup.hidden=false;document.getElementById("owner-maybe-later").hidden=false;document.getElementById("owner-return").hidden=true;ownerState.textContent=s.has_backup?"A second verified address is ready. Confirm the opt-in with a fresh passkey assertion.":"Add and verify a distinct second email to continue.";
+    if(s.has_backup){document.getElementById("backup-email").hidden=true;document.getElementById("send-backup-code").hidden=true;document.getElementById("enable-two-email").hidden=false;}
+    if(s.has_pending){challengeId=s.pending_challenge_id;document.getElementById("backup-email").hidden=true;document.getElementById("send-backup-code").hidden=true;document.getElementById("backup-verify").hidden=!!s.pending_verified;document.getElementById("enable-two-email").hidden=!s.pending_verified;ownerError.textContent=s.pending_verified?"Address verified. Confirm the change with your passkey.":"Enter the verification code sent to your second email.";}
+  });}
+  loadOwnerState().catch(function(){ownerState.textContent="Recovery settings could not be loaded. Try again after a fresh sign-in.";});
+  document.getElementById("owner-maybe-later").addEventListener("click",function(){ownerSetup.hidden=true;this.hidden=true;document.getElementById("owner-return").hidden=false;ownerState.textContent="Setup deferred. Your existing recovery policy is unchanged; return any time to finish.";});
+  document.getElementById("owner-return").addEventListener("click",function(){loadOwnerState().catch(function(){ownerState.textContent="Recovery settings could not be loaded. Try again after a fresh sign-in.";});});
+  document.getElementById("send-backup-code").addEventListener("click",async function(){this.disabled=true;ownerError.textContent="";try{var r=await request("/security/recovery/contact",{address:document.getElementById("backup-email").value.trim()});if(!r.ok)throw Error();var d=await r.json();challengeId=d.challenge_id;document.getElementById("backup-verify").hidden=false;ownerError.textContent="Enter the code sent to that address. It expires in 10 minutes.";}catch(e){ownerError.textContent="We couldn't start verification. Check the address and try again.";this.disabled=false;}});
+  document.getElementById("verify-backup").addEventListener("click",async function(){this.disabled=true;try{var r=await request("/security/recovery/contact/verify",{challenge_id:challengeId,code:document.getElementById("backup-code").value.trim()});if(!r.ok)throw Error();document.getElementById("backup-email").hidden=true;document.getElementById("backup-verify").hidden=true;document.getElementById("send-backup-code").hidden=true;document.getElementById("enable-two-email").hidden=false;ownerError.textContent="Address verified. Confirm the exact change with your passkey.";}catch(e){ownerError.textContent="That code couldn't be verified. Try again before it expires.";this.disabled=false;}});
+  document.getElementById("enable-two-email").addEventListener("click",async function(){this.disabled=true;try{var begin=await request("/security/recovery/owner/assertion/begin",{challenge_id:challengeId});if(!begin.ok)throw Error();var b=await begin.json(),o=b.options.publicKey;o.challenge=decode64(o.challenge);if(o.allowCredentials)o.allowCredentials=o.allowCredentials.map(function(c){return Object.assign({},c,{id:decode64(c.id)});});var credential=await navigator.credentials.get({publicKey:o});var finish=await request("/security/recovery/owner/assertion/finish",{intent_id:b.intent_id,assertion:assertionJSON(credential)});if(!finish.ok)throw Error();ownerState.textContent="Two-email recovery is enabled. Sign in again to see your updated recovery readiness.";ownerSetup.hidden=true;document.getElementById("owner-maybe-later").hidden=true;}catch(e){ownerError.textContent="Passkey confirmation failed or expired. Start the confirmation again.";this.disabled=false;}});
+})();
+</script>
+</body>
+</html>

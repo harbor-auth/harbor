@@ -86,6 +86,11 @@ type BFFSessionRecord struct {
 	// setup before normal use. When true, the session scope is enrollment-only.
 	RecoveryRequired bool
 
+	// RecoveryEnrollment marks the restricted BFF session minted from recovery
+	// proof. It remains set when registration finishes, preventing signup
+	// acknowledgement endpoints from promoting a recovery flow to full scope.
+	RecoveryEnrollment bool
+
 	// AuthMethod is the authentication method used during the login ceremony.
 	// It is set by FinishLoginWithParsedData (passkey) or the TOTP/recovery-code
 	// step-up handler. The zero value (empty string) means the method is unknown;

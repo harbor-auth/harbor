@@ -17,6 +17,26 @@ type AccountIdentifier struct {
 	VerifiedAt     pgtype.Timestamptz `json:"verified_at"`
 }
 
+type AccountSecurityState struct {
+	UserID            pgtype.UUID        `json:"user_id"`
+	Region            string             `json:"region"`
+	RecoveryPolicy    string             `json:"recovery_policy"`
+	PolicyVersion     int64              `json:"policy_version"`
+	SessionVersion    int64              `json:"session_version"`
+	BusinessProtected bool               `json:"business_protected"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type AccountTokenBinding struct {
+	TokenID        string             `json:"token_id"`
+	UserID         pgtype.UUID        `json:"user_id"`
+	Region         string             `json:"region"`
+	ClientID       string             `json:"client_id"`
+	SessionVersion int64              `json:"session_version"`
+	ExpiresAt      pgtype.Timestamptz `json:"expires_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
 type AuditEvent struct {
 	ID         pgtype.UUID        `json:"id"`
 	Region     string             `json:"region"`
@@ -26,6 +46,16 @@ type AuditEvent struct {
 	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
 	// Envelope-encrypted event detail (ciphertext under the user DEK). NULL for pre-migration rows. Operator sees only event_type + timestamp; crypto-shred via users.dek_wrapped destruction (DESIGN §4.4, §11.6).
 	PayloadEncrypted []byte `json:"payload_encrypted"`
+}
+
+type BusinessRecoveryEligibility struct {
+	UserID        pgtype.UUID        `json:"user_id"`
+	Region        string             `json:"region"`
+	ClientID      string             `json:"client_id"`
+	TokenID       string             `json:"token_id"`
+	OwnerEligible bool               `json:"owner_eligible"`
+	ExpiresAt     pgtype.Timestamptz `json:"expires_at"`
+	RecordedAt    pgtype.Timestamptz `json:"recorded_at"`
 }
 
 type ByoDomain struct {
@@ -129,10 +159,40 @@ type MfaFactor struct {
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
+type PendingRecoveryContact struct {
+	ID               pgtype.UUID        `json:"id"`
+	UserID           pgtype.UUID        `json:"user_id"`
+	Region           string             `json:"region"`
+	AddressHash      []byte             `json:"address_hash"`
+	AddressEncrypted []byte             `json:"address_encrypted"`
+	CodeVerifier     []byte             `json:"code_verifier"`
+	ExpiresAt        pgtype.Timestamptz `json:"expires_at"`
+	VerifiedAt       pgtype.Timestamptz `json:"verified_at"`
+	Attempts         int32              `json:"attempts"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
 type RecoveryAttempt struct {
 	UserID      pgtype.UUID        `json:"user_id"`
 	FailedCount int32              `json:"failed_count"`
 	LockedUntil pgtype.Timestamptz `json:"locked_until"`
+}
+
+type RecoveryAttemptBudget struct {
+	Region          string             `json:"region"`
+	SubjectHash     []byte             `json:"subject_hash"`
+	WindowStartedAt pgtype.Timestamptz `json:"window_started_at"`
+	Attempts        int32              `json:"attempts"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+type RecoveryAuditEvent struct {
+	ID         pgtype.UUID        `json:"id"`
+	UserID     pgtype.UUID        `json:"user_id"`
+	Region     string             `json:"region"`
+	RequestID  pgtype.UUID        `json:"request_id"`
+	EventType  string             `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
 }
 
 type RecoveryCode struct {
@@ -142,6 +202,86 @@ type RecoveryCode struct {
 	Salt      []byte             `json:"salt"`
 	UsedAt    pgtype.Timestamptz `json:"used_at"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+type RecoveryContact struct {
+	ID               pgtype.UUID        `json:"id"`
+	UserID           pgtype.UUID        `json:"user_id"`
+	Region           string             `json:"region"`
+	AddressHash      []byte             `json:"address_hash"`
+	AddressEncrypted []byte             `json:"address_encrypted"`
+	VerifiedAt       pgtype.Timestamptz `json:"verified_at"`
+	Role             string             `json:"role"`
+	Active           bool               `json:"active"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
+type RecoveryMailDelivery struct {
+	ID               pgtype.UUID        `json:"id"`
+	UserID           pgtype.UUID        `json:"user_id"`
+	Region           string             `json:"region"`
+	RequestID        pgtype.UUID        `json:"request_id"`
+	ContactID        pgtype.UUID        `json:"contact_id"`
+	MessageKind      string             `json:"message_kind"`
+	IdempotencyKey   string             `json:"idempotency_key"`
+	AcceptedAt       pgtype.Timestamptz `json:"accepted_at"`
+	NextAttemptAt    pgtype.Timestamptz `json:"next_attempt_at"`
+	Attempts         int32              `json:"attempts"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	PayloadEncrypted []byte             `json:"payload_encrypted"`
+}
+
+type RecoveryRequest struct {
+	ID                     pgtype.UUID        `json:"id"`
+	UserID                 pgtype.UUID        `json:"user_id"`
+	Region                 string             `json:"region"`
+	BrowserCookieHash      []byte             `json:"browser_cookie_hash"`
+	PolicyVersion          int64              `json:"policy_version"`
+	State                  string             `json:"state"`
+	StartedAt              pgtype.Timestamptz `json:"started_at"`
+	ExpiresAt              pgtype.Timestamptz `json:"expires_at"`
+	VerifiedAt             pgtype.Timestamptz `json:"verified_at"`
+	RegistrationExpiresAt  pgtype.Timestamptz `json:"registration_expires_at"`
+	CompletedAt            pgtype.Timestamptz `json:"completed_at"`
+	CanceledAt             pgtype.Timestamptz `json:"canceled_at"`
+	RegistrationSessionKey *string            `json:"registration_session_key"`
+	DeliveryMode           string             `json:"delivery_mode"`
+}
+
+type RecoveryRequestContact struct {
+	RequestID             pgtype.UUID        `json:"request_id"`
+	UserID                pgtype.UUID        `json:"user_id"`
+	Region                string             `json:"region"`
+	ContactID             pgtype.UUID        `json:"contact_id"`
+	AlertAcceptedAt       pgtype.Timestamptz `json:"alert_accepted_at"`
+	CodeVerifier          []byte             `json:"code_verifier"`
+	CodeExpiresAt         pgtype.Timestamptz `json:"code_expires_at"`
+	CodeConsumedAt        pgtype.Timestamptz `json:"code_consumed_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	CancellationTokenHash []byte             `json:"cancellation_token_hash"`
+	CodeRequired          bool               `json:"code_required"`
+}
+
+type RecoverySettingsIntent struct {
+	ID                  pgtype.UUID        `json:"id"`
+	UserID              pgtype.UUID        `json:"user_id"`
+	Region              string             `json:"region"`
+	SessionID           string             `json:"session_id"`
+	WebauthnSessionHash []byte             `json:"webauthn_session_hash"`
+	PendingContactID    pgtype.UUID        `json:"pending_contact_id"`
+	ChangeHash          []byte             `json:"change_hash"`
+	OwnerEligible       bool               `json:"owner_eligible"`
+	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
+	ConsumedAt          pgtype.Timestamptz `json:"consumed_at"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+}
+
+type RecoveryTotpStep struct {
+	UserID     pgtype.UUID        `json:"user_id"`
+	Region     string             `json:"region"`
+	FactorID   pgtype.UUID        `json:"factor_id"`
+	TimeStep   int64              `json:"time_step"`
+	ConsumedAt pgtype.Timestamptz `json:"consumed_at"`
 }
 
 type RelayAddress struct {
@@ -211,6 +351,7 @@ type Session struct {
 	AuthTime         int64              `json:"auth_time"`
 	Acr              string             `json:"acr"`
 	Amr              []string           `json:"amr"`
+	SessionVersion   int64              `json:"session_version"`
 }
 
 type SigningKey struct {

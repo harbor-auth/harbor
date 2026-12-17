@@ -24,6 +24,16 @@ type SessionResolver interface {
 	Resolve(ctx context.Context, client Client, scope string) (subject, userID string, authenticated bool, err error)
 }
 
+// AccountSessionVersionStore returns the regional account-wide version used to
+// fence authentication artifacts after recovery or a security-policy change.
+type AccountSessionVersionStore interface {
+	CurrentSessionVersion(ctx context.Context, userID, region string) (int64, error)
+}
+
+type AccountTokenBinder interface {
+	BindAccessToken(ctx context.Context, tokenID, userID, region, clientID string, version int64, expiresAt time.Time) error
+}
+
 // RevocationSink receives the theft signal when an authorization code is reused:
 // every token minted from that code must be revoked (docs/DESIGN.md §11.7, §3.5).
 type RevocationSink interface {
@@ -85,40 +95,42 @@ const defaultCodeTTL = 60 * time.Second
 // (a silent default would re-introduce the error-swallow the field is here
 // to prevent; see docs/design/principles/error-handling.md §1.11).
 type ServiceConfig struct {
-	Issuer       string
-	Clients      ClientRegistry
-	Codes        AuthCodeStore
-	Tokens       TokenIssuer
-	Sessions     SessionResolver
-	SessionStore SessionStore
-	Grants       GrantStore
-	Revocations  RevocationSink
-	Outbox       RevocationOutbox
-	Logger       *slog.Logger
-	NewCode      func() (string, error)
-	NewSessionID func() (string, error) // optional; defaults to uuid.NewString
-	Now          func() time.Time
-	CodeTTL      time.Duration
+	Issuer          string
+	Clients         ClientRegistry
+	Codes           AuthCodeStore
+	Tokens          TokenIssuer
+	Sessions        SessionResolver
+	SessionStore    SessionStore
+	Grants          GrantStore
+	AccountVersions AccountSessionVersionStore
+	Revocations     RevocationSink
+	Outbox          RevocationOutbox
+	Logger          *slog.Logger
+	NewCode         func() (string, error)
+	NewSessionID    func() (string, error) // optional; defaults to uuid.NewString
+	Now             func() time.Time
+	CodeTTL         time.Duration
 }
 
 // Service coordinates the pure validators (authorize.go, token.go, pkce.go) with
 // the stores and issuer. It holds no per-request state and performs no HTTP —
 // the thin HTTP layer is internal/oidcapi.
 type Service struct {
-	issuer       string
-	clients      ClientRegistry
-	codes        AuthCodeStore
-	tokens       TokenIssuer
-	sessions     SessionResolver
-	sessionStore SessionStore
-	grants       GrantStore
-	revocations  RevocationSink
-	outbox       RevocationOutbox
-	logger       *slog.Logger
-	newCode      func() (string, error)
-	newSessionID func() (string, error)
-	now          func() time.Time
-	codeTTL      time.Duration
+	issuer          string
+	clients         ClientRegistry
+	codes           AuthCodeStore
+	tokens          TokenIssuer
+	sessions        SessionResolver
+	sessionStore    SessionStore
+	grants          GrantStore
+	accountVersions AccountSessionVersionStore
+	revocations     RevocationSink
+	outbox          RevocationOutbox
+	logger          *slog.Logger
+	newCode         func() (string, error)
+	newSessionID    func() (string, error)
+	now             func() time.Time
+	codeTTL         time.Duration
 }
 
 // NewService builds a Service. It rejects an incomplete object graph so a
@@ -144,20 +156,21 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 
 	svc := &Service{
-		issuer:       cfg.Issuer,
-		clients:      cfg.Clients,
-		codes:        cfg.Codes,
-		tokens:       cfg.Tokens,
-		sessions:     cfg.Sessions,
-		sessionStore: cfg.SessionStore,
-		grants:       cfg.Grants,
-		revocations:  cfg.Revocations,
-		outbox:       cfg.Outbox,
-		logger:       cfg.Logger,
-		newCode:      cfg.NewCode,
-		newSessionID: cfg.NewSessionID,
-		now:          cfg.Now,
-		codeTTL:      cfg.CodeTTL,
+		issuer:          cfg.Issuer,
+		clients:         cfg.Clients,
+		codes:           cfg.Codes,
+		tokens:          cfg.Tokens,
+		sessions:        cfg.Sessions,
+		sessionStore:    cfg.SessionStore,
+		grants:          cfg.Grants,
+		accountVersions: cfg.AccountVersions,
+		revocations:     cfg.Revocations,
+		outbox:          cfg.Outbox,
+		logger:          cfg.Logger,
+		newCode:         cfg.NewCode,
+		newSessionID:    cfg.NewSessionID,
+		now:             cfg.Now,
+		codeTTL:         cfg.CodeTTL,
 	}
 	if svc.logger == nil {
 		svc.logger = slog.Default()
@@ -343,6 +356,10 @@ func (s *Service) AuthorizeWithUser(ctx context.Context, req AuthorizeWithUserRe
 	if !found || grant.PairwiseSub != subject || len(scopesMissing(ConsentedScopes(grant), strings.Fields(req.Scope))) > 0 {
 		return nil, ErrInteractionRequired
 	}
+	sessionVersion, versionErr := s.currentSessionVersion(ctx, req.UserID, grant.Region)
+	if versionErr != nil {
+		return nil, redirectErr(ErrCodeServerError, "login could not be completed")
+	}
 
 	codeStr, err := s.newCode()
 	if err != nil {
@@ -358,6 +375,8 @@ func (s *Service) AuthorizeWithUser(ctx context.Context, req AuthorizeWithUserRe
 		Scope:               req.Scope,
 		Subject:             subject,
 		UserID:              req.UserID,
+		Region:              grant.Region,
+		SessionVersion:      sessionVersion,
 		GrantID:             grant.ID,
 		Nonce:               req.Nonce,
 		CodeChallenge:       req.CodeChallenge,
@@ -422,6 +441,10 @@ func (s *Service) Authorize(ctx context.Context, req AuthorizeRequest) (*Authori
 	if !decision.Skip || !found || grant.PairwiseSub != subject {
 		return nil, ErrInteractionRequired
 	}
+	sessionVersion, versionErr := s.currentSessionVersion(ctx, userID, grant.Region)
+	if versionErr != nil {
+		return nil, redirectErr(ErrCodeServerError, "login could not be completed")
+	}
 
 	codeStr, err := s.newCode()
 	if err != nil {
@@ -436,6 +459,8 @@ func (s *Service) Authorize(ctx context.Context, req AuthorizeRequest) (*Authori
 		Scope:               validated.Scope,
 		Subject:             subject,
 		UserID:              userID,
+		Region:              grant.Region,
+		SessionVersion:      sessionVersion,
 		GrantID:             grant.ID,
 		Nonce:               validated.Nonce,
 		CodeChallenge:       validated.CodeChallenge,
@@ -452,6 +477,20 @@ func (s *Service) Authorize(ctx context.Context, req AuthorizeRequest) (*Authori
 		Code:        codeStr,
 		State:       validated.State,
 	}, nil
+}
+
+func (s *Service) currentSessionVersion(ctx context.Context, userID, region string) (int64, error) {
+	if s.accountVersions == nil {
+		return 0, nil // legacy/test wiring; production hot path supplies the shared store
+	}
+	version, err := s.accountVersions.CurrentSessionVersion(ctx, userID, region)
+	if err != nil {
+		return 0, err
+	}
+	if version <= 0 {
+		return 0, errors.New("oidc: invalid account session version")
+	}
+	return version, nil
 }
 
 // Token exchanges an authorization code for tokens. The ordering is the
@@ -485,6 +524,15 @@ func (s *Service) Token(ctx context.Context, req TokenRequest) (*IssuedTokens, *
 	client, authenticated := s.AuthenticateClient(ctx, req.ClientID, req.ClientAuthMethod, req.ClientSecret)
 	if !authenticated {
 		return nil, &TokenError{Code: ErrCodeInvalidClient, Description: "client authentication failed", Status: 401}
+	}
+	if s.accountVersions != nil && stored.SessionVersion > 0 {
+		current, versionErr := s.currentSessionVersion(ctx, stored.UserID, stored.Region)
+		if versionErr != nil {
+			return nil, &TokenError{Code: ErrCodeServerError, Description: "could not validate account session", Status: 500}
+		}
+		if current != stored.SessionVersion {
+			return nil, invalidGrant("authorization code is no longer valid")
+		}
 	}
 
 	// Reuse is a revocation action: require code binding, PKCE, and client
@@ -527,15 +575,16 @@ func (s *Service) Token(ctx context.Context, req TokenRequest) (*IssuedTokens, *
 	}
 
 	tokens, err := s.tokens.Issue(ctx, IssueParams{
-		Issuer:   s.issuer,
-		Subject:  result.Code.Subject,
-		GrantID:  result.Code.GrantID,
-		ClientID: result.Code.ClientID,
-		Scope:    result.Code.Scope,
-		Nonce:    result.Code.Nonce,
-		AuthTime: result.Code.AuthTime.Unix(),
-		ACR:      result.Code.ACR,
-		AMR:      result.Code.AMR,
+		Issuer:         s.issuer,
+		Subject:        result.Code.Subject,
+		GrantID:        result.Code.GrantID,
+		ClientID:       result.Code.ClientID,
+		Scope:          result.Code.Scope,
+		Nonce:          result.Code.Nonce,
+		AuthTime:       result.Code.AuthTime.Unix(),
+		ACR:            result.Code.ACR,
+		AMR:            result.Code.AMR,
+		SessionVersion: result.Code.SessionVersion,
 	})
 	if err != nil {
 		return nil, &TokenError{Code: ErrCodeServerError, Description: "could not issue tokens", Status: 500}
@@ -544,6 +593,11 @@ func (s *Service) Token(ctx context.Context, req TokenRequest) (*IssuedTokens, *
 	// Carry the internal user UUID out to the HTTP layer for audit emission
 	// (token.issued). Never serialized to the client — see IssuedTokens.UserID.
 	tokens.UserID = result.Code.UserID
+	if binder, ok := s.accountVersions.(AccountTokenBinder); ok {
+		if tokens.AccessTokenID == "" || tokens.SessionVersion == 0 || binder.BindAccessToken(ctx, tokens.AccessTokenID, result.Code.UserID, result.Code.Region, result.Code.ClientID, result.Code.SessionVersion, s.now().Add(time.Duration(tokens.ExpiresIn)*time.Second)) != nil {
+			return nil, &TokenError{Code: ErrCodeServerError, Description: "could not bind access token to account", Status: 500}
+		}
+	}
 
 	// Issue an opaque, rotating refresh token ONLY when offline_access was
 	// granted AND we captured a real user_id at consent time (docs/DESIGN.md
@@ -776,9 +830,10 @@ func (s *Service) Refresh(ctx context.Context, req TokenRequest) (*IssuedTokens,
 		// Nonce is intentionally omitted: OIDC Core §12.2 specifies that the
 		// nonce claim is only required in the initial ID token (from /authorize)
 		// and MUST NOT be included in tokens issued via refresh_token grant.
-		AuthTime: session.AuthTime,
-		ACR:      session.ACR,
-		AMR:      session.AMR,
+		AuthTime:       session.AuthTime,
+		ACR:            session.ACR,
+		AMR:            session.AMR,
+		SessionVersion: session.SessionVersion,
 	})
 	if err != nil {
 		s.logger.ErrorContext(ctx, "refresh: token signing failed",
@@ -790,6 +845,11 @@ func (s *Service) Refresh(ctx context.Context, req TokenRequest) (*IssuedTokens,
 	// Carry the internal user UUID out to the HTTP layer for audit emission
 	// (token.refreshed). Never serialized to the client — see IssuedTokens.UserID.
 	tokens.UserID = session.UserID
+	if binder, ok := s.accountVersions.(AccountTokenBinder); ok {
+		if tokens.AccessTokenID == "" || tokens.SessionVersion == 0 || binder.BindAccessToken(ctx, tokens.AccessTokenID, session.UserID, session.Region, session.ClientID, session.SessionVersion, s.now().Add(time.Duration(tokens.ExpiresIn)*time.Second)) != nil {
+			return nil, &TokenError{Code: ErrCodeServerError, Description: "could not bind access token to account", Status: 500}
+		}
+	}
 
 	// Step C: generate new opaque refresh-token material.
 	newPlaintext, newHash, err := newOpaqueToken()

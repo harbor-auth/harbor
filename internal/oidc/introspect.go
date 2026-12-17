@@ -41,6 +41,14 @@ type IntrospectRequest struct {
 	IsAdmin bool
 }
 
+type AccountTokenVerifier interface {
+	IsAccountTokenCurrent(ctx context.Context, tokenID, userID, region, clientID string) (bool, error)
+}
+
+type BusinessReadinessStore interface {
+	BusinessRecoveryReady(ctx context.Context, tokenID, clientID, region string) (bool, error)
+}
+
 // IntrospectResponse is the domain model for an RFC 7662 token introspection
 // response. The Active field is always present; additional claims are only
 // populated when Active is true.
@@ -51,7 +59,8 @@ type IntrospectRequest struct {
 type IntrospectResponse struct {
 	// Active is true if the token is valid, not expired, and not revoked.
 	// False otherwise (expired, revoked, malformed, or cross-client query).
-	Active bool
+	Active        bool
+	BusinessReady *bool
 
 	// Sub is the pairwise subject identifier (PPID) for the token's user.
 	// Only present when Active is true.
@@ -99,8 +108,11 @@ func InactiveIntrospectResponse() IntrospectResponse {
 
 // IntrospectConfig holds the dependencies for token introspection.
 type IntrospectConfig struct {
-	Clients ClientRegistry
-	Grants  GrantStore
+	Clients           ClientRegistry
+	Grants            GrantStore
+	AccountTokens     AccountTokenVerifier
+	BusinessClientID  string
+	BusinessReadiness BusinessReadinessStore
 
 	// Verifier is the shared JWT verifier used by all token consumers. When
 	// supplied, the remaining verification fields are ignored.
@@ -128,8 +140,11 @@ type IntrospectConfig struct {
 
 // Introspector handles RFC 7662 token introspection.
 type Introspector struct {
-	clients ClientRegistry
-	grants  GrantStore
+	clients           ClientRegistry
+	grants            GrantStore
+	accountTokens     AccountTokenVerifier
+	businessClientID  string
+	businessReadiness BusinessReadinessStore
 
 	verifier *JWTVerifier
 }
@@ -137,7 +152,7 @@ type Introspector struct {
 // NewIntrospector creates an Introspector with the given configuration.
 func NewIntrospector(cfg IntrospectConfig) *Introspector {
 	if cfg.Verifier != nil {
-		return &Introspector{clients: cfg.Clients, grants: cfg.Grants, verifier: cfg.Verifier}
+		return &Introspector{clients: cfg.Clients, grants: cfg.Grants, accountTokens: cfg.AccountTokens, businessClientID: cfg.BusinessClientID, businessReadiness: cfg.BusinessReadiness, verifier: cfg.Verifier}
 	}
 	now := cfg.Now
 	if now == nil {
@@ -150,7 +165,7 @@ func NewIntrospector(cfg IntrospectConfig) *Introspector {
 		// empty verifier so a bad configured key fails closed instead of panicking.
 		verifier, _ = NewJWTVerifier(JWTVerifierConfig{Now: now}) //nolint:errcheck // empty configuration is valid by construction
 	}
-	return &Introspector{clients: cfg.Clients, grants: cfg.Grants, verifier: verifier}
+	return &Introspector{clients: cfg.Clients, grants: cfg.Grants, accountTokens: cfg.AccountTokens, businessClientID: cfg.BusinessClientID, businessReadiness: cfg.BusinessReadiness, verifier: verifier}
 }
 
 // Introspect validates an access token and returns its active status and
@@ -187,11 +202,17 @@ func (i *Introspector) Introspect(ctx context.Context, req IntrospectRequest) In
 	if err != nil || !found || grant.ID != claims.GrantID || len(scopesMissing(ConsentedScopes(grant), strings.Fields(claims.Scope))) > 0 {
 		return InactiveIntrospectResponse()
 	}
+	if i.accountTokens != nil {
+		current, err := i.accountTokens.IsAccountTokenCurrent(ctx, claims.JTI, grant.UserID, grant.Region, claims.Audience)
+		if err != nil || !current {
+			return InactiveIntrospectResponse()
+		}
+	}
 
 	// Step 6: Cross-client isolation — aud must match caller's client_id
 	// unless the caller is an admin (IsAdmin=true).
 	// All checks passed — token is active
-	return IntrospectResponse{
+	resp := IntrospectResponse{
 		Active:    true,
 		Sub:       claims.Subject,
 		Scope:     claims.Scope,
@@ -203,4 +224,15 @@ func (i *Introspector) Introspect(ctx context.Context, req IntrospectRequest) In
 		Jti:       claims.JTI,
 		TokenType: "Bearer",
 	}
+	if i.businessClientID != "" && claims.Audience == i.businessClientID {
+		if i.businessReadiness == nil {
+			return InactiveIntrospectResponse()
+		}
+		ready, err := i.businessReadiness.BusinessRecoveryReady(ctx, claims.JTI, claims.Audience, grant.Region)
+		if err != nil {
+			return InactiveIntrospectResponse()
+		}
+		resp.BusinessReady = &ready
+	}
+	return resp
 }

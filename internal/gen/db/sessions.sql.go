@@ -13,11 +13,12 @@ import (
 
 const createSession = `-- name: CreateSession :one
 INSERT INTO sessions (
-    id, region, user_id, client_id, grant_id, device_label, refresh_token_hash, expires_at, scopes, auth_time, acr, amr
+    id, region, user_id, client_id, grant_id, device_label, refresh_token_hash, expires_at, scopes, auth_time, acr, amr, session_version
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+    COALESCE((SELECT session_version FROM account_security_state WHERE user_id=$3 AND region=$2), 1)
 )
-RETURNING id, region, user_id, device_label, refresh_token_hash, created_at, expires_at, revoked_at, client_id, grant_id, scopes, auth_time, acr, amr
+RETURNING id, region, user_id, device_label, refresh_token_hash, created_at, expires_at, revoked_at, client_id, grant_id, scopes, auth_time, acr, amr, session_version
 `
 
 type CreateSessionParams struct {
@@ -66,6 +67,7 @@ func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) (S
 		&i.AuthTime,
 		&i.Acr,
 		&i.Amr,
+		&i.SessionVersion,
 	)
 	return i, err
 }
@@ -83,7 +85,7 @@ func (q *Queries) DeleteExpiredSessions(ctx context.Context) error {
 }
 
 const getActiveSession = `-- name: GetActiveSession :one
-SELECT sessions.id, sessions.region, sessions.user_id, sessions.device_label, sessions.refresh_token_hash, sessions.created_at, sessions.expires_at, sessions.revoked_at, sessions.client_id, sessions.grant_id, sessions.scopes, sessions.auth_time, sessions.acr, sessions.amr FROM sessions
+SELECT sessions.id, sessions.region, sessions.user_id, sessions.device_label, sessions.refresh_token_hash, sessions.created_at, sessions.expires_at, sessions.revoked_at, sessions.client_id, sessions.grant_id, sessions.scopes, sessions.auth_time, sessions.acr, sessions.amr, sessions.session_version FROM sessions
 LEFT JOIN grants ON sessions.grant_id = grants.id
 WHERE sessions.id = $1
   AND sessions.revoked_at IS NULL
@@ -118,13 +120,14 @@ func (q *Queries) GetActiveSession(ctx context.Context, id pgtype.UUID) (Session
 		&i.AuthTime,
 		&i.Acr,
 		&i.Amr,
+		&i.SessionVersion,
 	)
 	return i, err
 }
 
 const getSession = `-- name: GetSession :one
 
-SELECT id, region, user_id, device_label, refresh_token_hash, created_at, expires_at, revoked_at, client_id, grant_id, scopes, auth_time, acr, amr FROM sessions
+SELECT id, region, user_id, device_label, refresh_token_hash, created_at, expires_at, revoked_at, client_id, grant_id, scopes, auth_time, acr, amr, session_version FROM sessions
 WHERE id = $1
 `
 
@@ -149,13 +152,17 @@ func (q *Queries) GetSession(ctx context.Context, id pgtype.UUID) (Session, erro
 		&i.AuthTime,
 		&i.Acr,
 		&i.Amr,
+		&i.SessionVersion,
 	)
 	return i, err
 }
 
 const getSessionByHash = `-- name: GetSessionByHash :one
-SELECT id, region, user_id, device_label, refresh_token_hash, created_at, expires_at, revoked_at, client_id, grant_id, scopes, auth_time, acr, amr FROM sessions
-WHERE refresh_token_hash = $1
+SELECT sessions.id, sessions.region, sessions.user_id, sessions.device_label, sessions.refresh_token_hash, sessions.created_at, sessions.expires_at, sessions.revoked_at, sessions.client_id, sessions.grant_id, sessions.scopes, sessions.auth_time, sessions.acr, sessions.amr, sessions.session_version FROM sessions
+LEFT JOIN account_security_state state
+  ON state.user_id=sessions.user_id AND state.region=sessions.region
+WHERE sessions.refresh_token_hash = $1
+  AND (state.user_id IS NULL OR sessions.session_version = state.session_version)
 `
 
 // GetSessionByHash looks up a session by its refresh_token_hash regardless of
@@ -180,12 +187,13 @@ func (q *Queries) GetSessionByHash(ctx context.Context, refreshTokenHash []byte)
 		&i.AuthTime,
 		&i.Acr,
 		&i.Amr,
+		&i.SessionVersion,
 	)
 	return i, err
 }
 
 const listSessionsByUser = `-- name: ListSessionsByUser :many
-SELECT id, region, user_id, device_label, refresh_token_hash, created_at, expires_at, revoked_at, client_id, grant_id, scopes, auth_time, acr, amr FROM sessions
+SELECT id, region, user_id, device_label, refresh_token_hash, created_at, expires_at, revoked_at, client_id, grant_id, scopes, auth_time, acr, amr, session_version FROM sessions
 WHERE user_id = $1
   AND revoked_at IS NULL
 ORDER BY created_at DESC
@@ -215,6 +223,7 @@ func (q *Queries) ListSessionsByUser(ctx context.Context, userID pgtype.UUID) ([
 			&i.AuthTime,
 			&i.Acr,
 			&i.Amr,
+			&i.SessionVersion,
 		); err != nil {
 			return nil, err
 		}
@@ -244,6 +253,8 @@ SET revoked_at = now()
 WHERE id = $1
   AND revoked_at IS NULL
   AND expires_at > now()
+  AND (NOT EXISTS (SELECT 1 FROM account_security_state state WHERE state.user_id=sessions.user_id AND state.region=sessions.region)
+       OR EXISTS (SELECT 1 FROM account_security_state state WHERE state.user_id=sessions.user_id AND state.region=sessions.region AND state.session_version=sessions.session_version))
 `
 
 // Compare-and-swap used by refresh rotation. Exactly one concurrent replica

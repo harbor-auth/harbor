@@ -335,7 +335,7 @@ func TestHandler_EnrollmentSession_ReadsUserHandle(t *testing.T) {
 func TestHandler_FinishRegistration_RecoverySession_ClearsRecoveryRequired(t *testing.T) {
 	const handle = "recovering-user"
 	store := NewInMemoryStore()
-	store.PutUser(NewUser([]byte(handle), "user@example.com", "User", nil))
+	store.PutUser(NewUser([]byte(handle), "user@example.com", "User", []gowebauthn.Credential{{ID: []byte("retired-key")}}))
 	sessions := NewInMemorySessionStore()
 	svc, err := NewService(testConfig(), store, sessions)
 	if err != nil {
@@ -377,6 +377,14 @@ func TestHandler_FinishRegistration_RecoverySession_ClearsRecoveryRequired(t *te
 	}
 	if !store.RecoveryCleared([]byte(handle)) {
 		t.Fatal("recovery_required was not cleared: register/finish must call svc.FinishRecoveryRegistration for a recovery session")
+	}
+	user, err := store.GetUser(context.Background(), []byte(handle))
+	if err != nil {
+		t.Fatalf("GetUser after replacement: %v", err)
+	}
+	credentials := user.WebAuthnCredentials()
+	if len(credentials) != 1 || string(credentials[0].ID) == "retired-key" {
+		t.Fatalf("recovery credentials = %v; want exactly one replacement key", credentials)
 	}
 }
 

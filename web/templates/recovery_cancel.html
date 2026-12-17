@@ -1,0 +1,7 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Block recovery — Harbor</title>
+<style>body{font-family:system-ui,sans-serif;background:#f5f5f5;color:#111;margin:0}.card{max-width:440px;margin:12vh auto;background:white;padding:2rem;border-radius:8px;box-shadow:0 1px 3px #0001}p{line-height:1.55;color:#555}button{width:100%;padding:.8rem;margin-top:1rem;background:#1a1a2e;color:white;border:0;border-radius:5px;font:inherit;font-weight:600;cursor:pointer}#status{min-height:1.5rem}</style></head>
+<body><main class="card"><h1>Block this recovery request?</h1><p>If you did not start this request, confirm below to cancel it. Opening this page has not changed the request.</p><button id="cancel" type="button">Block this recovery</button><p id="status" role="status" aria-live="polite"></p><a href="/signin">Return to sign in</a></main>
+<script>(function(){"use strict";var token={{printf "%q" .Token}};document.getElementById("cancel").addEventListener("click",function(){fetch("/recovery/cancel-confirmation",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirmation_token:token})}).then(function(){document.getElementById("status").textContent="If the request was active, it has been canceled.";document.getElementById("cancel").disabled=true;}).catch(function(){document.getElementById("status").textContent="We could not process this request. Try again.";});});})();</script>
+</body></html>

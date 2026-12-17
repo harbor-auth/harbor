@@ -105,12 +105,14 @@ func (f *fakeRecoveryStatusChecker) IsRecoveryRequired(_ context.Context, userID
 type fakeEnrollmentCallerSource struct {
 	userID    string
 	sessionID string
+	recovery  bool
 }
 
 func (f fakeEnrollmentCallerSource) CallerID(_ context.Context) string { return f.userID }
 func (f fakeEnrollmentCallerSource) SessionID(_ context.Context) string {
 	return f.sessionID
 }
+func (f fakeEnrollmentCallerSource) IsRecoveryEnrollment(_ context.Context) bool { return f.recovery }
 
 // fakeCallerSessionSource wraps fakeCallerSource with a fixed SessionID so
 // tests can exercise the CallerSessionSource type assertion in
@@ -479,6 +481,39 @@ func TestPostRecoveryAcknowledge_EnrollmentOnlySessionSucceeds(t *testing.T) {
 	}
 }
 
+func TestPostRecoveryAcknowledge_RecoveryEnrollmentCannotPromoteSession(t *testing.T) {
+	s, clearer, refresher := newAcknowledgeServer()
+	enrollmentSessions := NewInMemoryEnrollmentSessionStore()
+	if err := enrollmentSessions.Save(context.Background(), "recovery-session", []byte("user-1"), true, ""); err != nil {
+		t.Fatalf("save recovery enrollment session: %v", err)
+	}
+	s = s.WithEnrollmentCallerSource(fakeEnrollmentCallerSource{userID: "user-1", sessionID: "recovery-session"}).WithEnrollmentSessionStore(enrollmentSessions)
+	req := httptest.NewRequest(http.MethodPost, "/recovery/acknowledge", strings.NewReader("{}"))
+	req.AddCookie(&http.Cookie{Name: EnrollmentSessionCookieName, Value: "recovery-session"})
+	rec := httptest.NewRecorder()
+	s.PostRecoveryAcknowledge(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status=%d body=%s, want forbidden", rec.Code, rec.Body.String())
+	}
+	if clearer.clearedCount != 0 || refresher.called {
+		t.Fatalf("recovery acknowledgement promoted session: clearer=%+v refresher=%+v", clearer, refresher)
+	}
+}
+
+func TestPostRecoveryAcknowledge_RecoveryMarkerBlocksWhenEnrollmentCookieMissing(t *testing.T) {
+	s, clearer, refresher := newAcknowledgeServer()
+	s = s.WithEnrollmentCallerSource(fakeEnrollmentCallerSource{userID: "user-1", sessionID: "recovery-session", recovery: true})
+	req := httptest.NewRequest(http.MethodPost, "/recovery/acknowledge", strings.NewReader("{}"))
+	rec := httptest.NewRecorder()
+	s.PostRecoveryAcknowledge(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status=%d body=%s, want forbidden", rec.Code, rec.Body.String())
+	}
+	if clearer.clearedCount != 0 || refresher.called {
+		t.Fatalf("recovery acknowledgement promoted session: clearer=%+v refresher=%+v", clearer, refresher)
+	}
+}
+
 func TestPostRecoveryAcknowledge_Unauthorized(t *testing.T) {
 	s, _, _ := newAcknowledgeServer()
 	req := httptest.NewRequest(http.MethodPost, "/recovery/acknowledge", strings.NewReader("{}"))
@@ -605,6 +640,23 @@ func TestPostRecoveryBegin_Success(t *testing.T) {
 	}
 	if resp.RecoveryRequestID == "" {
 		t.Error("expected a recovery_request_id")
+	}
+}
+
+func TestRoutes_RetireLegacySingleCodeReset(t *testing.T) {
+	s := newTestServer(nil)
+	mux := http.NewServeMux()
+	s.Routes(mux)
+	for _, path := range []string{"/recovery/begin", "/recovery/complete"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"user_id":"u","code":"c"}`))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusGone {
+			t.Errorf("POST %s status=%d body=%s, want 410", path, rec.Code, rec.Body.String())
+		}
+		if len(rec.Result().Cookies()) != 0 {
+			t.Errorf("POST %s issued cookies after protocol retirement", path)
+		}
 	}
 }
 
@@ -1154,8 +1206,8 @@ func TestRoutesRegistersRecovery(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/recovery/begin", strings.NewReader(`{"user_id":"user-1"}`))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("routed status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusGone {
+		t.Fatalf("routed status = %d, want 410; body=%s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -1187,5 +1239,31 @@ func TestInMemoryRecoveryCeremonyStore_LookupUnknown(t *testing.T) {
 	store := NewInMemoryRecoveryCeremonyStore()
 	if _, _, err := store.Lookup(context.Background(), "nope"); !errors.Is(err, ErrRecoveryCeremonyNotFound) {
 		t.Errorf("Lookup(unknown) = %v, want ErrRecoveryCeremonyNotFound", err)
+	}
+}
+
+func TestBusinessRecoveryAcceptsDistinctMixedProofPairs(t *testing.T) {
+	for _, proofs := range [][]RecoveryProof{
+		{{Method: "email", Code: "email-code"}, {Method: "totp", Code: "app-code"}},
+		{{Method: "recovery_code", Code: "saved-code"}, {Method: "email", Code: "email-code"}},
+		{{Method: "recovery_code", Code: "saved-code"}, {Method: "totp", Code: "app-code"}},
+		{{Method: "email", Code: "primary-code"}, {Method: "email", Code: "backup-code"}},
+	} {
+		if !proofPolicyAllows("business_two_email", proofs) {
+			t.Errorf("business recovery rejected valid proof pair: %+v", proofs)
+		}
+	}
+}
+
+func TestBusinessRecoveryRejectsSingleInboxAndDuplicateMethods(t *testing.T) {
+	for _, proofs := range [][]RecoveryProof{
+		{{Method: "email", Code: "email-code"}},
+		{{Method: "email", Code: "same"}, {Method: "email", Code: "same"}},
+		{{Method: "totp", Code: "first"}, {Method: "totp", Code: "second"}},
+		{{Method: "email", Code: "email-code"}, {Method: "password", Code: "password"}},
+	} {
+		if proofPolicyAllows("business_two_email", proofs) {
+			t.Errorf("business recovery accepted invalid proof pair: %+v", proofs)
+		}
 	}
 }

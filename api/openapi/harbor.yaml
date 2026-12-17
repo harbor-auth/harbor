@@ -16,6 +16,9 @@ info:
 servers:
   - url: https://auth.eu.harbor.example
     description: EU region (home-jurisdiction issuer)
+tags:
+  - name: Recovery
+    description: Browser-bound account recovery and passkey replacement.
 paths:
   /healthz:
     get:
@@ -389,6 +392,44 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OAuthError"
+  /business/recovery/eligibility:
+    post:
+      operationId: postBusinessRecoveryEligibility
+      summary: Record business recovery eligibility
+      description: >-
+        Authenticated confidential business-client assertion for a verified
+        access token. The assertion is bound to the token's current regional
+        account version and cannot change account recovery policy or grant
+        business access.
+      security:
+        - basicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: "#/components/schemas/BusinessRecoveryEligibilityRequest"
+      responses:
+        "204":
+          description: Eligibility recorded for the verified token.
+        "400":
+          description: Invalid or stale token request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthError"
+        "401":
+          description: Missing or invalid confidential-client credentials.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthError"
+        "503":
+          description: Regional account state is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthError"
   /end_session:
     get:
       operationId: getEndSession
@@ -539,8 +580,148 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /recovery/start:
+    post:
+      operationId: startRecovery
+      tags: [Recovery]
+      summary: Start a browser-bound account recovery request
+      description: >-
+        Returns the same accepted response for eligible and ineligible account
+        identifiers. Sets a Secure, HttpOnly, SameSite=Strict recovery cookie;
+        callers must keep it through proof and replacement registration.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: {type: string, format: email}
+                recovery_email: {type: string, format: email}
+      responses:
+        "202":
+          description: Request accepted without disclosing account eligibility.
+          headers:
+            Set-Cookie:
+              schema: {type: string}
+              description: Opaque __Host-harbor-recovery browser binding.
+        "400": {description: Malformed request.}
+        "429": {description: Shared recovery attempt budget exceeded.}
+  /recovery/status:
+    get:
+      operationId: getRecoveryStatus
+      tags: [Recovery]
+      summary: Read the current browser-bound recovery status
+      description: Returns a generic state for the browser binding without exposing account or factor details.
+      security: [{recoveryCookie: []}]
+      responses:
+        "200":
+          description: Generic state for the browser's active recovery request.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state]
+                properties:
+                  state: {type: string, enum: [unavailable, pending, waiting, verified]}
+                  wait_until: {type: string, format: date-time}
+  /recovery/cancel-confirmation:
+    get:
+      operationId: previewRecoveryCancellation
+      tags: [Recovery]
+      summary: Open a cancellation link without changing request state
+      description: Safe for link previews; opening the URL does not mutate or cancel the recovery request.
+      parameters:
+        - in: query
+          name: token
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: HTML confirmation page; opening the link never cancels.
+          content:
+            text/html:
+              schema: {type: string}
+    post:
+      operationId: confirmRecoveryCancellation
+      tags: [Recovery]
+      summary: Confirm cancellation from a recovery alert
+      description: Confirms cancellation with a generic response so the token cannot be used to enumerate requests.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmation_token]
+              properties:
+                confirmation_token: {type: string}
+      responses:
+        "202":
+          description: >-
+            Generic processed response whether or not a request remained
+            active.
+  /recovery/proof:
+    post:
+      operationId: verifyRecoveryProofs
+      tags: [Recovery]
+      summary: Submit all required proofs together
+      description: All policy-required proofs are checked and consumed atomically for the same browser-bound request.
+      security: [{recoveryCookie: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proofs]
+              properties:
+                proofs:
+                  type: array
+                  minItems: 1
+                  maxItems: 2
+                  items:
+                    type: object
+                    required: [method, code]
+                    properties:
+                      method: {type: string, enum: [email, totp, recovery_code]}
+                      code: {type: string}
+      responses:
+        "200": {description: All proofs accepted atomically.}
+        "401": {description: Generic proof failure.}
+  /recovery/replacement/begin:
+    post:
+      operationId: beginRecoveryReplacement
+      tags: [Recovery]
+      summary: Begin one WebAuthn replacement registration
+      description: Returns a single-use WebAuthn challenge bound to the verified recovery request.
+      security: [{recoveryCookie: []}]
+      responses:
+        "200": {description: WebAuthn creation options bound to the verified recovery request.}
+        "401": {description: Recovery request unavailable.}
+  /recovery/replacement/finish:
+    post:
+      operationId: finishRecoveryReplacement
+      tags: [Recovery]
+      summary: Complete one WebAuthn replacement registration
+      description: Atomically retires old credentials and completes recovery; normal sign-in is required afterward.
+      security: [{recoveryCookie: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200": {description: Replacement committed; caller must sign in normally.}
+        "401": {description: Recovery request unavailable.}
 components:
   securitySchemes:
+    recoveryCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-harbor-recovery
+      description: Opaque browser-only recovery binding; never an authentication session.
     basicAuth:
       type: http
       scheme: basic
@@ -942,6 +1123,16 @@ components:
           enum:
             - access_token
             - refresh_token
+    BusinessRecoveryEligibilityRequest:
+      type: object
+      required: [token, owner_eligible]
+      properties:
+        token:
+          type: string
+          description: Verified business client's access token.
+        owner_eligible:
+          type: boolean
+          description: Server-side owner or confirmed onboarding result from the authenticated business client.
     IntrospectResponse:
       type: object
       description: >-
@@ -972,6 +1163,11 @@ components:
           description: >-
             The client_id that the token was issued to. Only present when
             `active` is true.
+        business_ready:
+          type: boolean
+          description: >-
+            Whether an active business-client token has current owner eligibility,
+            enforced recovery protection, and a usable backup. No factor details are returned.
         exp:
           type: integer
           description: >-
