@@ -11,12 +11,16 @@ import (
 )
 
 type Querier interface {
+	AdvanceAccountSessionVersion(ctx context.Context, arg AdvanceAccountSessionVersionParams) (int64, error)
 	ApplyCloudClientMutation(ctx context.Context, arg ApplyCloudClientMutationParams) ([]byte, error)
 	ApplyCloudClientOperation(ctx context.Context, arg ApplyCloudClientOperationParams) ([]byte, error)
+	BindAccountToken(ctx context.Context, arg BindAccountTokenParams) (int64, error)
+	CancelRecoveryRequest(ctx context.Context, arg CancelRecoveryRequestParams) (int64, error)
 	// Atomically marks a recovery code as used (only if unused). Returns the
 	// updated row if successful, or no rows if the code was already used.
 	// This is the core fail-closed operation: a code can only be consumed once.
 	ConsumeRecoveryCode(ctx context.Context, id pgtype.UUID) (RecoveryCode, error)
+	ConsumeRecoveryTOTPTimeStep(ctx context.Context, arg ConsumeRecoveryTOTPTimeStepParams) (int64, error)
 	// Count pending revocations (for monitoring/alerting).
 	CountPendingRevocations(ctx context.Context) (int64, error)
 	// Counts remaining unused recovery codes for a user. Used to warn users
@@ -129,6 +133,8 @@ type Querier interface {
 	// liveness on every authentication, so even an orphan that somehow existed
 	// could never reach /token.
 	CreateNamespacedClient(ctx context.Context, arg CreateNamespacedClientParams) (RelyingParty, error)
+	CreateRecoveryContact(ctx context.Context, arg CreateRecoveryContactParams) (RecoveryContact, error)
+	CreateRecoveryRequest(ctx context.Context, arg CreateRecoveryRequestParams) (RecoveryRequest, error)
 	// CreateRegisteredClient inserts a dynamically-registered client (RFC 7591).
 	// Includes all new columns from migration 0012 for dynamic registration.
 	CreateRegisteredClient(ctx context.Context, arg CreateRegisteredClientParams) (RelyingParty, error)
@@ -171,6 +177,7 @@ type Querier interface {
 	// Background cleanup, off the hot path.
 	DeleteDeliveredRevocations(ctx context.Context, createdAt pgtype.Timestamptz) error
 	DeleteExpiredPendingSignup(ctx context.Context, id pgtype.UUID) (int64, error)
+	DeleteExpiredRecoveryState(ctx context.Context, retention pgtype.Interval) (int64, error)
 	// DeleteExpiredSessions reaps rows whose refresh token has expired — background
 	// cleanup, off the hot path.
 	DeleteExpiredSessions(ctx context.Context) error
@@ -218,6 +225,9 @@ type Querier interface {
 	// no longer need revocation (the JWT itself is invalid). Run nightly as
 	// background cleanup, off the hot path.
 	GCExpiredRevokedJTIs(ctx context.Context) error
+	// Recovery persistence. Every user lookup is constrained by home region; missing
+	// account_security_state bindings intentionally return no row.
+	GetAccountSecurityState(ctx context.Context, arg GetAccountSecurityStateParams) (AccountSecurityState, error)
 	// Region-pinned lookup by relay_token for active addresses only. Used by the
 	// inbound MTA to reject mail to deactivated addresses (hard-bounce kill switch).
 	GetActiveRelayAddressByToken(ctx context.Context, relayToken string) (RelayAddress, error)
@@ -258,6 +268,7 @@ type Querier interface {
 	// ID (rawID) returned by the authenticator during assertion. Required by the
 	// login ceremony to locate which stored passkey is being used (DESIGN §3.1).
 	GetCredentialByWebAuthnCredID(ctx context.Context, webauthnCredID []byte) (Credential, error)
+	GetCurrentAccountTokenBinding(ctx context.Context, arg GetCurrentAccountTokenBindingParams) (GetCurrentAccountTokenBindingRow, error)
 	// Queries for the federated_identities table (db/migrations/0021) — the
 	// corporate-SSO handoff's namespace-scoped external-subject -> Harbor user_id
 	// mapping. The query IS the contract (DESIGN §1.3): `sqlc generate` produces
@@ -282,6 +293,7 @@ type Querier interface {
 	// Retrieves all recovery codes for a user (used and unused).
 	// Caller uses this to validate a submitted code against the hashes.
 	GetRecoveryCodesByUser(ctx context.Context, userID pgtype.UUID) ([]RecoveryCode, error)
+	GetRecoveryRequestForBrowser(ctx context.Context, arg GetRecoveryRequestForBrowserParams) (RecoveryRequest, error)
 	// GetRegisteredClient retrieves a client by its registration_access_token_hash
 	// (RFC 7592 client configuration endpoint). Returns sql.ErrNoRows if no match.
 	GetRegisteredClient(ctx context.Context, registrationAccessTokenHash []byte) (RelyingParty, error)
@@ -369,6 +381,7 @@ type Querier interface {
 	// retries and duplicate pub/sub messages are safe.
 	InsertRevokedJTI(ctx context.Context, arg InsertRevokedJTIParams) (RevokedJti, error)
 	ListAccountIdentifiers(ctx context.Context, userID pgtype.UUID) ([]AccountIdentifier, error)
+	ListActiveRecoveryContacts(ctx context.Context, arg ListActiveRecoveryContactsParams) ([]RecoveryContact, error)
 	// ListActiveRevokedJTIs returns all JTIs that are still within their JWT's
 	// original expiry window. Used to rehydrate the bloom filter on startup.
 	ListActiveRevokedJTIs(ctx context.Context) ([]RevokedJti, error)
@@ -401,11 +414,13 @@ type Querier interface {
 	ListSessionsByUser(ctx context.Context, userID pgtype.UUID) ([]Session, error)
 	// Row locks prevent a concurrent crypto-shred from being overwritten.
 	ListUserDEKsToRewrap(ctx context.Context, arg ListUserDEKsToRewrapParams) ([]ListUserDEKsToRewrapRow, error)
+	LockRecoveryAccount(ctx context.Context, arg LockRecoveryAccountParams) (AccountSecurityState, error)
 	// Serializes rotation/seed/scheduler transactions across replicas.
 	LockSigningKeyRotation(ctx context.Context) error
 	// MarkMFAFactorUsed burns a one-time factor (e.g. a recovery code) so it can't
 	// be replayed. Only flips unused → used, so a double-spend is a no-op.
 	MarkMFAFactorUsed(ctx context.Context, id pgtype.UUID) error
+	MarkRecoveryRequestVerified(ctx context.Context, arg MarkRecoveryRequestVerifiedParams) (int64, error)
 	// Mark a revocation signal as successfully delivered. Called after
 	// RevocationSink.RevokeSessionsByUserClient succeeds.
 	MarkRevocationDelivered(ctx context.Context, id pgtype.UUID) error
@@ -415,6 +430,7 @@ type Querier interface {
 	// Reactivates a previously deactivated relay address. Clears deactivated_at
 	// and sets state back to 'active'.
 	ReactivateRelayAddress(ctx context.Context, id pgtype.UUID) error
+	RecordBusinessRecoveryEligibility(ctx context.Context, arg RecordBusinessRecoveryEligibilityParams) (int64, error)
 	ReplaceUserDEK(ctx context.Context, arg ReplaceUserDEKParams) error
 	// Resets the lockout state for a user after successful recovery.
 	// Clears failed_count and locked_until.
@@ -521,6 +537,7 @@ type Querier interface {
 	// set promoted_at when promoting to active, and retired_at when retiring.
 	// The CHECK constraint signing_keys_state_timestamps enforces invariants.
 	UpdateSigningKeyState(ctx context.Context, arg UpdateSigningKeyStateParams) (SigningKey, error)
+	UpsertAccountSecurityState(ctx context.Context, arg UpsertAccountSecurityStateParams) (AccountSecurityState, error)
 	// Queries for the consent_grants table (DESIGN §11). The query IS the contract
 	// (DESIGN §1.3): `sqlc generate` (via @codegen) produces typed Go — never
 	// hand-write DB types. Tracks per-(user, RP, scope) consent; enforced at
@@ -529,6 +546,7 @@ type Querier interface {
 	// consent_grants name is now an updatable view over grants. Consent may update
 	// an existing canonical grant, but may not invent its region or pairwise_sub.
 	UpsertConsentGrant(ctx context.Context, arg UpsertConsentGrantParams) (ConsentGrant, error)
+	UpsertRecoveryAttemptBudget(ctx context.Context, arg UpsertRecoveryAttemptBudgetParams) (RecoveryAttemptBudget, error)
 	// Upserts the recovery attempts record for a user. Used to increment
 	// failed_count or set locked_until after too many failures.
 	UpsertRecoveryAttempts(ctx context.Context, arg UpsertRecoveryAttemptsParams) (RecoveryAttempt, error)
