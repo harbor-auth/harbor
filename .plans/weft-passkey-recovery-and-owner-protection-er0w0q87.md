@@ -310,3 +310,16 @@ Resolve the production wiring blocker for regional browser recovery while preser
 - Implement the authenticated GET /security/recovery journey and connect supported actions to production handlers.
 - Add isolated regression coverage and run browser preflight, relevant tests and repository gates.
 - Commit and push to the shared feature branch.
+
+## Task 16: Authenticated owner recovery browser fixture
+
+### Goal
+
+Add a runnable integration-only real Chromium journey for the authenticated owner recovery settings page using isolated PostgreSQL/Redis, a loopback TLS origin, the real BFF session middleware and management handlers, captured local mail, and Chromium's virtual WebAuthn authenticator. Retain screenshots and the command for downstream QA.
+
+### Approach
+
+1. Reuse isolated schema, signup enrollment, owner recovery, and mail worker setup patterns from `internal/mgmtapi/signup_integration_test.go`.
+2. Construct the real management HTTP routes behind BFF session middleware; seed only initial active account/session/passkey and current owner eligibility; serve the page over loopback TLS.
+3. Drive the rendered settings page with Playwright and Chromium CDP. Complete contact verification and fresh passkey confirmation through real browser requests.
+4. Verify persisted owner policy/readiness, exercise Maybe later, save screenshots, and document the test command. Run the journey and `make agent-check` before committing.
