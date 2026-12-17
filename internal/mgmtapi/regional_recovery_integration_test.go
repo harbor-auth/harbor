@@ -25,6 +25,8 @@ import (
 	"github.com/fxamacker/cbor/v2"
 	"github.com/google/uuid"
 	db "github.com/harbor-auth/harbor/internal/gen/db"
+	"github.com/harbor-auth/harbor/internal/identity"
+	"github.com/harbor-auth/harbor/internal/recoverymail"
 	webauthnsvc "github.com/harbor-auth/harbor/internal/webauthn"
 	"github.com/harbor-auth/harbor/internal/workers"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -117,6 +119,15 @@ func (c *runtimeRecoveryMailCapture) SendMessage(_ context.Context, to, subject,
 	c.bodies = append(c.bodies, body)
 	c.recipients = append(c.recipients, to)
 	return nil
+}
+
+type runtimeRecoveryTOTP struct{ factorID string }
+
+func (v runtimeRecoveryTOTP) VerifyRecoveryTOTP(_ context.Context, _, code string) (string, int64, error) {
+	if code != "654321" {
+		return "", 0, errRecoveryOperationUnavailable
+	}
+	return v.factorID, 42, nil
 }
 
 func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
@@ -454,5 +465,262 @@ func TestRecoveryEnabledRuntimeStartStatusIntegration(t *testing.T) {
 	var credentialCount int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM credentials WHERE user_id=$1 AND region='EU' AND type='passkey'`, pgtype.UUID{Bytes: userID, Valid: true}).Scan(&credentialCount); err != nil || credentialCount != 1 {
 		t.Fatalf("replacement credentials=%d err=%v", credentialCount, err)
+	}
+}
+
+func TestBusinessRecoveryMixedProofsAndDelayedEmailPairIntegration(t *testing.T) {
+	ctx := context.Background()
+	dsn := requiredIntegrationDatabaseURL(t)
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	schema := "business_recovery_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	}()
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	migrations, err := filepath.Glob("../../db/migrations/*.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, migration := range migrations {
+		sql, err := os.ReadFile(migration)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, string(sql)); err != nil {
+			t.Fatalf("apply %s: %v", migration, err)
+		}
+	}
+
+	lookupKey := []byte("0123456789abcdef0123456789abcdef")
+	seedBusinessAccount := func(email string, withTOTP bool) (uuid.UUID, uuid.UUID, string) {
+		t.Helper()
+		userID, factorID := uuid.New(), uuid.New()
+		primary, backup := email, "backup-"+email
+		primaryHash := hmac.New(sha256.New, lookupKey)
+		_, _ = primaryHash.Write([]byte("harbor-signup-v1:identifier:EU:email\x00" + primary))
+		backupHash := hmac.New(sha256.New, lookupKey)
+		_, _ = backupHash.Write([]byte("harbor-signup-v1:identifier:EU:email\x00" + backup))
+		primaryAddress, e := recoverymail.Encrypt(lookupKey, "EU", recoverymail.Payload{To: primary, Subject: "Recovery contact", Body: "Primary recovery contact."})
+		if e != nil {
+			t.Fatal(e)
+		}
+		backupAddress, e := recoverymail.Encrypt(lookupKey, "EU", recoverymail.Payload{To: backup, Subject: "Recovery contact", Body: "Backup recovery contact."})
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = pool.Exec(ctx, `INSERT INTO users(id,region,status,dek_wrapped,pairwise_secret)
+			VALUES($1,'EU','active',decode('01','hex'),decode('02','hex'))`, userID); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = pool.Exec(ctx, `INSERT INTO account_identifiers(user_id,region,kind,lookup_hash,encrypted_value)
+			VALUES($1,'EU','email',$2,decode('03','hex'))`, userID, primaryHash.Sum(nil)); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = pool.Exec(ctx, `INSERT INTO account_security_state(user_id,region,recovery_policy,business_protected)
+			VALUES($1,'EU','business_two_email',true)`, userID); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = pool.Exec(ctx, `INSERT INTO recovery_contacts(id,user_id,region,address_hash,address_encrypted,verified_at,role)
+			VALUES($1,$2,'EU',$3,$4,now(),'primary'),($5,$2,'EU',$6,$7,now(),'backup')`,
+			uuid.New(), userID, primaryHash.Sum(nil), primaryAddress, uuid.New(), backupHash.Sum(nil), backupAddress); e != nil {
+			t.Fatal(e)
+		}
+		if withTOTP {
+			if _, e = pool.Exec(ctx, `INSERT INTO mfa_factors(id,user_id,region,type,secret) VALUES($1,$2,'EU','totp',decode('01','hex'))`, factorID, userID); e != nil {
+				t.Fatal(e)
+			}
+		}
+		return userID, factorID, primary
+	}
+
+	protocol, err := NewRegionalRecoveryProtocol(pool, "EU", lookupKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protocol.WithRecoveryCancellationURL("https://harbor.example/recovery/cancel-confirmation")
+	fasterUser, factorID, fasterEmail := seedBusinessAccount("mixed-"+uuid.NewString()+"@example.test", true)
+	protocol.WithRecoveryTOTPProofVerifier(runtimeRecoveryTOTP{factorID: factorID.String()})
+	mailer := &runtimeRecoveryMailCapture{}
+	dispatcher, err := workers.NewEncryptedRecoveryMailDispatcher(lookupKey, mailer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailStore, err := workers.NewDBRecoveryMailStore(db.New(pool), dispatcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailWorker, err := workers.NewRecoveryMailWorker(mailStore, "EU", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, err := workers.NewDBRecoveryMailCodeScheduler(pool, lookupKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailWorker.WithScheduler(scheduler)
+	start := func(email, recoveryEmail string) string {
+		t.Helper()
+		browser := recoveryBrowserHash(uuid.NewString())
+		if err := protocol.Start(ctx, "EU", browser, email, recoveryEmail); err != nil {
+			t.Fatalf("start business recovery without resubmitting backup email: %v", err)
+		}
+		if err := mailWorker.RunOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := mailWorker.RunOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return browser
+	}
+	proofCodeFor := func(email string, after int) string {
+		t.Helper()
+		for i := after; i < len(mailer.recipients); i++ {
+			if mailer.recipients[i] != email || !strings.Contains(mailer.bodies[i], "Your Harbor recovery code is:") {
+				continue
+			}
+			code := strings.TrimSpace(strings.TrimPrefix(mailer.bodies[i], "Your Harbor recovery code is:"))
+			return strings.Fields(code)[0]
+		}
+		t.Fatalf("no captured recovery code for %s: recipients=%v", email, mailer.recipients)
+		return ""
+	}
+	cancellationTokenFor := func(email string, after int) string {
+		t.Helper()
+		for i := after; i < len(mailer.recipients); i++ {
+			if mailer.recipients[i] != email || !strings.Contains(mailer.bodies[i], "cancel-confirmation") {
+				continue
+			}
+			for _, field := range strings.Fields(mailer.bodies[i]) {
+				if !strings.HasPrefix(field, "https://") || !strings.Contains(field, "cancel-confirmation") {
+					continue
+				}
+				link, err := url.Parse(strings.TrimRight(field, ".,)"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if token := link.Query().Get("token"); token != "" {
+					return token
+				}
+			}
+		}
+		t.Fatalf("no cancellation link for %s: recipients=%v", email, mailer.recipients)
+		return ""
+	}
+	fastBrowser := start(fasterEmail, "")
+	if mailer.count != 4 {
+		t.Fatalf("business owner with an enrolled app should receive both alerts and immediate email proofs: count=%d recipients=%v", mailer.count, mailer.recipients)
+	}
+	fasterBackup := "backup-" + fasterEmail
+	primaryCode := proofCodeFor(fasterEmail, 0)
+	backupCode := proofCodeFor(fasterBackup, 0)
+	fastUserID := pgtype.UUID{Bytes: fasterUser, Valid: true}
+	if err := protocol.VerifyProofs(ctx, "EU", fastBrowser, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: primaryCode}}}); err == nil {
+		t.Fatal("business recovery accepted one inbox")
+	}
+	if err := protocol.VerifyProofs(ctx, "EU", fastBrowser, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: primaryCode}, {Method: "email", Code: backupCode}}}); err == nil {
+		t.Fatal("business recovery accepted both inboxes before the hold")
+	}
+	var consumed int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM recovery_request_contacts WHERE user_id=$1 AND code_consumed_at IS NOT NULL`, fastUserID).Scan(&consumed); err != nil || consumed != 0 {
+		t.Fatalf("early rejected email proofs consumed codes: %d %v", consumed, err)
+	}
+	if err := protocol.VerifyProofs(ctx, "EU", fastBrowser, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: primaryCode}, {Method: "totp", Code: "654321"}}}); err != nil {
+		t.Fatalf("email plus authenticator did not recover immediately: %v", err)
+	}
+
+	dualUser, _, dualEmail := seedBusinessAccount("dual-"+uuid.NewString()+"@example.test", true)
+	dualMailOffset := len(mailer.recipients)
+	dualBrowser := start(dualEmail, "")
+	dualBackup := "backup-" + dualEmail
+	dualPrimaryCode := proofCodeFor(dualEmail, 4)
+	dualBackupCode := proofCodeFor(dualBackup, 4)
+	dualUserID := pgtype.UUID{Bytes: dualUser, Valid: true}
+	if err := protocol.VerifyProofs(ctx, "EU", dualBrowser, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: dualPrimaryCode}, {Method: "email", Code: dualBackupCode}}}); err == nil {
+		t.Fatal("two-email business recovery skipped its 15-minute hold")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE recovery_request_contacts rc SET alert_accepted_at=CASE WHEN c.role='primary' THEN now()-interval '16 minutes' ELSE now()-interval '10 minutes' END
+		FROM recovery_contacts c WHERE rc.user_id=$1 AND c.id=rc.contact_id`, dualUserID); err != nil {
+		t.Fatal(err)
+	}
+	if err := protocol.VerifyProofs(ctx, "EU", dualBrowser, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: dualPrimaryCode}, {Method: "email", Code: dualBackupCode}}}); err == nil {
+		t.Fatal("two-email business recovery ignored the later alert acceptance")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE recovery_request_contacts SET alert_accepted_at=now()-interval '16 minutes' WHERE user_id=$1`, dualUserID); err != nil {
+		t.Fatal(err)
+	}
+	if err := protocol.VerifyProofs(ctx, "EU", dualBrowser, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: dualPrimaryCode}, {Method: "email", Code: dualBackupCode}}}); err != nil {
+		t.Fatalf("two distinct inbox proofs failed after the hold: %v", err)
+	}
+	if err := protocol.ConfirmCancellation(ctx, "EU", cancellationTokenFor(dualBackup, dualMailOffset)); err != nil {
+		t.Fatalf("backup inbox could not cancel after proof and before replacement: %v", err)
+	}
+	var dualState string
+	if err := pool.QueryRow(ctx, `SELECT state FROM recovery_requests WHERE user_id=$1`, dualUserID).Scan(&dualState); err != nil || dualState != "canceled" {
+		t.Fatalf("backup inbox cancellation state=%q err=%v", dualState, err)
+	}
+	cancelUser, _, cancelEmail := seedBusinessAccount("cancel-"+uuid.NewString()+"@example.test", false)
+	cancelMailOffset := len(mailer.recipients)
+	start(cancelEmail, "")
+	if err := protocol.ConfirmCancellation(ctx, "EU", cancellationTokenFor(cancelEmail, cancelMailOffset)); err != nil {
+		t.Fatalf("primary inbox could not cancel a pending business request: %v", err)
+	}
+	var cancelState string
+	if err := pool.QueryRow(ctx, `SELECT state FROM recovery_requests WHERE user_id=$1`, pgtype.UUID{Bytes: cancelUser, Valid: true}).Scan(&cancelState); err != nil || cancelState != "canceled" {
+		t.Fatalf("primary inbox cancellation state=%q err=%v", cancelState, err)
+	}
+
+	_, backupFactor, backupEmail := seedBusinessAccount("either-"+uuid.NewString()+"@example.test", true)
+	protocol.WithRecoveryTOTPProofVerifier(runtimeRecoveryTOTP{factorID: backupFactor.String()})
+	backupMailOffset := len(mailer.recipients)
+	backupBrowser := start(backupEmail, "backup-"+backupEmail)
+	backupInboxCode := proofCodeFor("backup-"+backupEmail, backupMailOffset)
+	if err := protocol.VerifyProofs(ctx, "EU", backupBrowser, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: backupInboxCode}, {Method: "totp", Code: "654321"}}}); err != nil {
+		t.Fatalf("backup inbox plus authenticator did not recover immediately: %v", err)
+	}
+	seedSavedCode := func(userID uuid.UUID) string {
+		t.Helper()
+		codes, err := identity.NewRecoveryManager().GenerateCodes(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := codes[0]
+		if _, err := pool.Exec(ctx, `INSERT INTO recovery_codes(id,user_id,code_hash,salt) VALUES($1,$2,$3,$4)`, uuid.New(), userID, code.Hash, code.Salt); err != nil {
+			t.Fatal(err)
+		}
+		return code.Plaintext
+	}
+	savedUser, _, savedEmail := seedBusinessAccount("saved-"+uuid.NewString()+"@example.test", true)
+	savedCode := seedSavedCode(savedUser)
+	savedMailOffset := len(mailer.recipients)
+	savedBrowser := start(savedEmail, "")
+	savedEmailCode := proofCodeFor(savedEmail, savedMailOffset)
+	if err := protocol.VerifyProofs(ctx, "EU", savedBrowser, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "email", Code: savedEmailCode}, {Method: "recovery_code", Code: savedCode}}}); err != nil {
+		t.Fatalf("email plus saved account code did not recover immediately: %v", err)
+	}
+
+	appUser, appFactor, appEmail := seedBusinessAccount("app-code-"+uuid.NewString()+"@example.test", true)
+	protocol.WithRecoveryTOTPProofVerifier(runtimeRecoveryTOTP{factorID: appFactor.String()})
+	appSavedCode := seedSavedCode(appUser)
+	appBrowser := start(appEmail, "")
+	if err := protocol.VerifyProofs(ctx, "EU", appBrowser, RecoveryProofSubmission{Proofs: []RecoveryProof{{Method: "recovery_code", Code: appSavedCode}, {Method: "totp", Code: "654321"}}}); err != nil {
+		t.Fatalf("saved account code plus authenticator did not recover immediately: %v", err)
 	}
 }

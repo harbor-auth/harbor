@@ -1241,3 +1241,29 @@ func TestInMemoryRecoveryCeremonyStore_LookupUnknown(t *testing.T) {
 		t.Errorf("Lookup(unknown) = %v, want ErrRecoveryCeremonyNotFound", err)
 	}
 }
+
+func TestBusinessRecoveryAcceptsDistinctMixedProofPairs(t *testing.T) {
+	for _, proofs := range [][]RecoveryProof{
+		{{Method: "email", Code: "email-code"}, {Method: "totp", Code: "app-code"}},
+		{{Method: "recovery_code", Code: "saved-code"}, {Method: "email", Code: "email-code"}},
+		{{Method: "recovery_code", Code: "saved-code"}, {Method: "totp", Code: "app-code"}},
+		{{Method: "email", Code: "primary-code"}, {Method: "email", Code: "backup-code"}},
+	} {
+		if !proofPolicyAllows("business_two_email", proofs) {
+			t.Errorf("business recovery rejected valid proof pair: %+v", proofs)
+		}
+	}
+}
+
+func TestBusinessRecoveryRejectsSingleInboxAndDuplicateMethods(t *testing.T) {
+	for _, proofs := range [][]RecoveryProof{
+		{{Method: "email", Code: "email-code"}},
+		{{Method: "email", Code: "same"}, {Method: "email", Code: "same"}},
+		{{Method: "totp", Code: "first"}, {Method: "totp", Code: "second"}},
+		{{Method: "email", Code: "email-code"}, {Method: "password", Code: "password"}},
+	} {
+		if proofPolicyAllows("business_two_email", proofs) {
+			t.Errorf("business recovery accepted invalid proof pair: %+v", proofs)
+		}
+	}
+}

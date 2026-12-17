@@ -147,11 +147,15 @@ func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHas
 	}
 	var selected []db.RecoveryContact
 	if state.RecoveryPolicy == "business_two_email" {
-		if recoveryEmail == "" || hmac.Equal(accountHash, selectedHash) {
+		if recoveryEmail != "" && hmac.Equal(accountHash, selectedHash) {
 			return nil
 		}
 		for _, contact := range contacts {
-			if hmac.Equal(contact.AddressHash, accountHash) || hmac.Equal(contact.AddressHash, selectedHash) {
+			if contact.Role == "primary" && hmac.Equal(contact.AddressHash, accountHash) {
+				selected = append(selected, contact)
+				continue
+			}
+			if contact.Role == "backup" && (recoveryEmail == "" || hmac.Equal(contact.AddressHash, selectedHash)) {
 				selected = append(selected, contact)
 			}
 		}
@@ -168,15 +172,7 @@ func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHas
 	if len(selected) == 0 {
 		return nil
 	}
-	alertContacts := make([]db.RecoveryContact, 0, len(contacts))
-	for _, contact := range contacts {
-		if hmac.Equal(contact.AddressHash, accountHash) || hmac.Equal(contact.AddressHash, selectedHash) {
-			alertContacts = append(alertContacts, contact)
-		}
-	}
-	if len(alertContacts) != len(contacts) {
-		return nil
-	}
+	alertContacts := contacts
 	requestID := uuid.New()
 	var expires pgtype.Timestamptz
 	if err := expires.Scan(time.Now().UTC().Add(recoveryRequestTTL)); err != nil {
@@ -203,9 +199,18 @@ func (p *RegionalRecoveryProtocol) Start(ctx context.Context, region, browserHas
 		if rows != 1 {
 			return errRecoveryOperationUnavailable
 		}
-		address := accountEmail
-		if !hmac.Equal(contact.AddressHash, accountHash) {
+		address := ""
+		switch {
+		case hmac.Equal(contact.AddressHash, accountHash):
+			address = accountEmail
+		case recoveryEmail != "" && hmac.Equal(contact.AddressHash, selectedHash):
 			address = selectedEmail
+		default:
+			addressPayload, err := recoverymail.Decrypt(p.lookupKey, region, contact.AddressEncrypted)
+			if err != nil || addressPayload.To == "" {
+				return errRecoveryOperationUnavailable
+			}
+			address = addressPayload.To
 		}
 		token, err := recoverymail.GenerateToken()
 		if err != nil {
@@ -368,7 +373,9 @@ func (p *RegionalRecoveryProtocol) VerifyProofs(ctx context.Context, region, bro
 	if len(contacts) == 0 || !proofPolicyAllows(state.RecoveryPolicy, submission.Proofs) {
 		return errRecoveryOperationUnavailable
 	}
-	if state.RecoveryPolicy == "email" || state.RecoveryPolicy == "business_two_email" {
+	needsEmailHold := state.RecoveryPolicy == "email" || state.RecoveryPolicy == "business_two_email" &&
+		len(submission.Proofs) == 2 && submission.Proofs[0].Method == "email" && submission.Proofs[1].Method == "email"
+	if needsEmailHold {
 		latestAlert := time.Time{}
 		for _, contact := range contacts {
 			if !contact.AlertAcceptedAt.Valid {
@@ -521,10 +528,11 @@ func proofPolicyAllows(policy string, proofs []RecoveryProof) bool {
 		return len(proofs) == 1 && proofs[0].Method == "email"
 	}
 	if policy == "business_two_email" {
-		return len(proofs) == 2 && proofs[0].Method == "email" && proofs[1].Method == "email" &&
-			proofs[0].Code != "" && proofs[1].Code != "" && proofs[0].Code != proofs[1].Code
+		if len(proofs) == 2 && proofs[0].Method == "email" && proofs[1].Method == "email" {
+			return proofs[0].Code != "" && proofs[1].Code != "" && proofs[0].Code != proofs[1].Code
+		}
 	}
-	if policy != "protected" || len(proofs) != 2 {
+	if policy != "protected" && policy != "business_two_email" || len(proofs) != 2 {
 		return false
 	}
 	allowed := map[string]bool{"email": true, "totp": true, "recovery_code": true}

@@ -456,7 +456,10 @@ type Querier interface {
 	// TTL (24h) expires or max retries exceeded. Triggers alerting.
 	MarkRevocationFailed(ctx context.Context, id pgtype.UUID) error
 	// Only queue delayed codes after ALL required alerts have been accepted; the
-	// deadline is measured from the latest acceptance timestamp.
+	// deadline is measured from the latest acceptance timestamp. Business owners
+	// with an active app or unused saved code also receive codes for a mixed proof
+	// as soon as both alerts are accepted; VerifyRecoveryProofs still holds a
+	// two-email proof until the full window expires.
 	QueueDueRecoveryCodes(ctx context.Context, region string) ([]QueueDueRecoveryCodesRow, error)
 	QueueRecoveryMail(ctx context.Context, arg QueueRecoveryMailParams) (int64, error)
 	// Reactivates a previously deactivated relay address. Clears deactivated_at

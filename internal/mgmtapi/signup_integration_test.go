@@ -517,6 +517,51 @@ func TestEmailSignupIntegration(t *testing.T) {
 	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || !ready {
 		t.Fatalf("fresh eligible session business_ready = %v, %v", ready, err)
 	}
+	if _, err = pool.Exec(ctx, `UPDATE recovery_contacts SET active=false WHERE user_id=$1 AND region='EU' AND role='backup'`, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || ready {
+		t.Fatalf("a single sign-in passkey qualified as a spare: %v %v", ready, err)
+	}
+	totpID := uuid.New()
+	if _, err = pool.Exec(ctx, `INSERT INTO mfa_factors(id,user_id,region,type,secret) VALUES($1,$2,'EU','totp',decode('01','hex'))`, totpID, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	security, err = q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: ownerUID, Region: "EU"})
+	if err != nil || security.RecoveryPolicy != "business_two_email" {
+		t.Fatalf("adding an authenticator changed the two-email opt-in: %+v %v", security, err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || !ready {
+		t.Fatalf("confirmed authenticator did not qualify as a backup: %v %v", ready, err)
+	}
+	if _, err = pool.Exec(ctx, `DELETE FROM mfa_factors WHERE id=$1`, totpID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || ready {
+		t.Fatalf("exhausted backup factors still qualified: %v %v", ready, err)
+	}
+	savedCodeID := uuid.New()
+	if _, err = pool.Exec(ctx, `INSERT INTO recovery_codes(id,user_id,code_hash,salt) VALUES($1,$2,decode(repeat('01',32),'hex'),decode(repeat('02',16),'hex'))`, savedCodeID, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || !ready {
+		t.Fatalf("unused saved recovery code did not qualify: %v %v", ready, err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE recovery_codes SET used_at=now() WHERE id=$1`, savedCodeID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || ready {
+		t.Fatalf("exhausted saved recovery code still qualified: %v %v", ready, err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE recovery_contacts SET active=true WHERE user_id=$1 AND region='EU' AND role='backup'`, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE account_security_state SET session_version=session_version+1 WHERE user_id=$1 AND region='EU'`, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || ready {
+		t.Fatalf("stale session remained business-ready: %v %v", ready, err)
+	}
 	replayConfirm := callOwner(ownerMux, "/security/recovery/owner/assertion/finish", confirmBody, confirmCookie)
 	if replayConfirm.Code == http.StatusOK {
 		t.Fatal("replayed signed confirmation succeeded")

@@ -12,3 +12,11 @@ Resolve the blocking settings gap: authenticated users need a durable, verified 
 4. Wire visible controls and Maybe later behavior into security settings, plus browser/HTTP/database integration coverage.
 5. Re-run recovery and owner-protection suites, inspect proof/replacement and owner race paths, update the review with current evidence and findings.
 6. Commit incrementally and push the task branch; complete task only with no unresolved blocking/high findings.
+
+## Task 13: Mixed recovery proofs and readiness
+
+1. Add failing regressions for business mixed proof combinations, email-only rejection, delayed two-email timing, and readiness based on confirmed, remaining recovery methods.
+2. Allow any distinct pair of enrolled recovery methods for business protection; retain the 15 minute hold only for two-email proof and cancellation through commit.
+3. Correct readiness so business owners need two verified recovery contacts or a genuine spare/active backup factor, and account for exhausted saved codes and stale session versions.
+4. Verify signup persists the verified primary recovery contact and disclosed personal email policy.
+5. Run isolated PostgreSQL/Redis and captured-mail recovery regressions, then `PATH=$HOME/.local/weft-tools/bin:$PATH GOTOOLCHAIN=auto make agent-check`.
