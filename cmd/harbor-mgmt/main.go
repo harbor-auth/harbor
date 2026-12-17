@@ -290,6 +290,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		WithRecoveryStatusChecker(recoveryStatusChecker{q: q}).
 		WithRecoverySessionRefresher(recoverySessionRefresher).
 		WithEnrollmentCallerSource(bffEnrollmentCallerAdapter{}).
+		WithEnrollmentSessionStore(enrollmentSessions).
 		WithMFA(mfaService).
 		WithMFASessionStamper(bffMFASessionStamper{store: bffStore}).
 		WithMFAEnrollmentGuard(bffMFAEnrollmentGuard{store: bffStore}).
@@ -403,6 +404,8 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("configure signin handler: %w", err)
 	}
 	mux.HandleFunc("GET /signin", signinHandler.ServeSignin)
+	mux.HandleFunc("GET /recovery", signinHandler.ServeRecovery)
+	mux.HandleFunc("GET /recovery/cancel-confirmation", signinHandler.ServeRecoveryCancellation)
 	handler := bff.Middleware(bffStore)(requireSensitiveManagementStepUp(bff.NewStepUpGate(bffStore, bff.DefaultStepUpTTL), mux))
 	// REGION itself was already parsed into `reg` near the top of run(), for
 	// the cloudIntegrationEnabled block above — this just finishes binding it

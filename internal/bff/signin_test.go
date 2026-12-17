@@ -115,6 +115,44 @@ func TestSigninHandler_ServeSignin_HappyPath(t *testing.T) {
 	}
 }
 
+func TestSigninHandler_ServeRecovery_RendersSignedOutJourney(t *testing.T) {
+	handler, err := NewSigninHandler(NewInMemoryBFFSessionStore(), testSigninTemplates(t), 5*time.Minute, nil, nil)
+	if err != nil {
+		t.Fatalf("NewSigninHandler: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeRecovery(rec, httptest.NewRequest(http.MethodGet, "/recovery", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, want := range []string{"/recovery/start", "/recovery/status", "/recovery/proof", "/recovery/replacement/finish", "sign in again"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("recovery page does not contain %q", want)
+		}
+	}
+}
+
+func TestSigninHandler_RecoveryCancellationPreviewDoesNotMutate(t *testing.T) {
+	handler, err := NewSigninHandler(NewInMemoryBFFSessionStore(), testSigninTemplates(t), 5*time.Minute, nil, nil)
+	if err != nil {
+		t.Fatalf("NewSigninHandler: %v", err)
+	}
+	store := NewInMemoryBFFSessionStore()
+	store.sessions["unchanged"] = BFFSessionRecord{RequestID: "unchanged", UserID: "user"}
+	handler.sessions = store
+	rec := httptest.NewRecorder()
+	handler.ServeRecoveryCancellation(rec, httptest.NewRequest(http.MethodGet, "/recovery/cancel-confirmation?token=%3Cscript%3E", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Opening this page has not changed") {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "var token=\"<script>") {
+		t.Fatal("cancellation token was not safely escaped in the page")
+	}
+	if _, ok := store.sessions["unchanged"]; !ok {
+		t.Fatal("GET cancellation preview changed a BFF session")
+	}
+}
+
 func TestSigninHandler_ServeSignin_ReturnToAllowlist(t *testing.T) {
 	tests := []struct {
 		name       string

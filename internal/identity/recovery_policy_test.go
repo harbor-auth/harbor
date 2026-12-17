@@ -22,6 +22,38 @@ func TestRecoveryPolicyFailsClosed(t *testing.T) {
 	}
 }
 
+func TestValidateRecoveryProofCombination(t *testing.T) {
+	tests := []struct {
+		name     string
+		policy   RecoveryPolicy
+		kinds    []RecoveryProofKind
+		held     bool
+		distinct bool
+		wantErr  bool
+	}{
+		{"personal delayed email", RecoveryPolicyEmail, []RecoveryProofKind{RecoveryProofEmail}, true, false, false},
+		{"personal email before hold", RecoveryPolicyEmail, []RecoveryProofKind{RecoveryProofEmail}, false, false, true},
+		{"personal two-email bypass", RecoveryPolicyEmail, []RecoveryProofKind{RecoveryProofEmail, RecoveryProofEmail}, true, true, true},
+		{"protected email and totp", RecoveryPolicyProtected, []RecoveryProofKind{RecoveryProofEmail, RecoveryProofTOTP}, false, false, false},
+		{"protected totp and saved code", RecoveryPolicyProtected, []RecoveryProofKind{RecoveryProofTOTP, RecoveryProofSavedCode}, false, false, false},
+		{"protected two email fail", RecoveryPolicyProtected, []RecoveryProofKind{RecoveryProofEmail, RecoveryProofEmail}, true, true, true},
+		{"business single inbox fail", RecoveryPolicyBusinessTwoEmail, []RecoveryProofKind{RecoveryProofEmail}, true, false, true},
+		{"business paired emails before hold", RecoveryPolicyBusinessTwoEmail, []RecoveryProofKind{RecoveryProofEmail, RecoveryProofEmail}, false, true, true},
+		{"business paired emails need distinct contacts", RecoveryPolicyBusinessTwoEmail, []RecoveryProofKind{RecoveryProofEmail, RecoveryProofEmail}, true, false, true},
+		{"business paired distinct emails", RecoveryPolicyBusinessTwoEmail, []RecoveryProofKind{RecoveryProofEmail, RecoveryProofEmail}, true, true, false},
+		{"business mixed immediate pair", RecoveryPolicyBusinessTwoEmail, []RecoveryProofKind{RecoveryProofTOTP, RecoveryProofEmail}, false, false, false},
+		{"same code kind fail", RecoveryPolicyProtected, []RecoveryProofKind{RecoveryProofSavedCode, RecoveryProofSavedCode}, false, false, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateRecoveryProofCombination(tc.policy, tc.kinds, tc.held, tc.distinct)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateRecoveryProofCombination() error=%v wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestRecoveryCodeVerifierIsBoundAndKeyed(t *testing.T) {
 	key := make([]byte, 32)
 	first, err := RecoveryCodeVerifier(key, "request", "contact", 3, "123456")

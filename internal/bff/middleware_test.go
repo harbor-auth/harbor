@@ -129,6 +129,26 @@ func TestMiddleware_SessionWithUserID(t *testing.T) {
 	}
 }
 
+func TestMiddleware_CarriesRecoveryEnrollmentPurpose(t *testing.T) {
+	store := NewInMemoryBFFSessionStore()
+	if err := store.Create(context.Background(), BFFSessionRecord{
+		RequestID: "recovery-session", UserID: "user-1", RecoveryEnrollment: true,
+		SessionScope: SessionScopeEnrollmentOnly, ExpiresAt: time.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	var got bool
+	h := Middleware(store)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		got = RecoveryEnrollmentFromContext(r.Context())
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/recovery/acknowledge", nil)
+	req.AddCookie(&http.Cookie{Name: CookieName, Value: "recovery-session"})
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if !got {
+		t.Fatal("recovery enrollment purpose was lost when loading the BFF session")
+	}
+}
+
 func TestMiddleware_ExpiredSession(t *testing.T) {
 	store := NewInMemoryBFFSessionStore()
 	ctx := context.Background()

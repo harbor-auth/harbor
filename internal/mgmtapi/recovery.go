@@ -34,6 +34,12 @@ const RecoveryScopedSessionCookieName = "__Host-harbor-bff"
 // is unknown or has expired.
 var ErrRecoveryCeremonyNotFound = errors.New("mgmtapi: recovery ceremony not found or expired")
 
+// PostLegacyRecoveryGone retires the single-code reset protocol. It remains a
+// registered route so stale clients receive an explicit terminal response.
+func (s *Server) PostLegacyRecoveryGone(w http.ResponseWriter, _ *http.Request) {
+	s.writeError(w, http.StatusGone, "recovery_protocol_retired", "use the browser recovery flow")
+}
+
 // RecoveryCodeGenerator generates a batch of single-use recovery codes. It is
 // satisfied by *identity.RecoveryManager.
 type RecoveryCodeGenerator interface {
@@ -743,6 +749,10 @@ func (s *Server) PostRecoveryAcknowledge(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 		return
 	}
+	if s.isRecoveryEnrollment(r) {
+		s.writeError(w, http.StatusForbidden, "invalid_session_scope", "recovery registration must finish before sign-in")
+		return
+	}
 	userID, sessionID := s.recoverySessionCaller(r.Context())
 	if userID == "" {
 		s.writeError(w, http.StatusUnauthorized, "unauthorized", "user authentication required")
@@ -785,4 +795,22 @@ func (s *Server) PostRecoveryAcknowledge(w http.ResponseWriter, r *http.Request)
 
 	s.logRecoveryEvent(r.Context(), userID, recoveryRegion(r), auditRecoverySucceeded)
 	s.writeJSON(w, http.StatusOK, recoveryAcknowledgeResponse{Status: "complete"})
+}
+
+func (s *Server) isRecoveryEnrollment(r *http.Request) bool {
+	if src, ok := s.enrollmentCallerSource.(RecoveryEnrollmentSource); ok && src.IsRecoveryEnrollment(r.Context()) {
+		return true
+	}
+	if src, ok := s.callerSource.(RecoveryEnrollmentSource); ok && src.IsRecoveryEnrollment(r.Context()) {
+		return true
+	}
+	if s.enrollmentSessions == nil {
+		return false
+	}
+	cookie, err := r.Cookie(EnrollmentSessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return false
+	}
+	_, recovery, _, err := s.enrollmentSessions.UserHandle(r.Context(), cookie.Value)
+	return err == nil && recovery
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	gowebauthn "github.com/go-webauthn/webauthn/webauthn"
@@ -330,6 +331,20 @@ func TestDBStore_SetRecoveryComplete_UnknownUser(t *testing.T) {
 	err := s.SetRecoveryComplete(context.Background(), uidBytes(pgUUID(uuid.New())))
 	if !errors.Is(err, ErrUserNotFound) {
 		t.Fatalf("err = %v, want ErrUserNotFound", err)
+	}
+}
+
+func TestDBStore_RecoveryReplacementRequiresTransactionPool(t *testing.T) {
+	u := uuid.New()
+	uid := pgtype.UUID{Bytes: u, Valid: true}
+	fake := &fakeStoreQuerier{users: map[pgtype.UUID]db.User{uid: {ID: uid, Region: "eu"}}}
+	store := NewDBStore(fake)
+	err := store.ReplaceCredentialsForRecovery(context.Background(), uidBytes(uid), gowebauthn.Credential{ID: []byte("new")})
+	if err == nil || !strings.Contains(err.Error(), "requires a transaction pool") {
+		t.Fatalf("ReplaceCredentialsForRecovery error=%v, want fail-closed transaction error", err)
+	}
+	if len(fake.credentials) != 0 {
+		t.Fatal("replacement without transaction must not persist a passkey")
 	}
 }
 

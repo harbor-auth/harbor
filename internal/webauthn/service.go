@@ -118,16 +118,18 @@ func (s *Service) FinishRegistration(ctx context.Context, userID []byte, session
 // first-time enrollment this uses AddCredential (not
 // AddCredentialAndActivateUser): a recovering user is already active.
 func (s *Service) FinishRecoveryRegistration(ctx context.Context, userID []byte, sessionKey string, body io.Reader) (*gowebauthn.Credential, error) {
+	user, err := s.store.GetUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(user.WebAuthnCredentials()) == 0 {
+		return nil, ErrRecoveryRequiresExistingCredential
+	}
 	cred, err := s.verifyRegistration(ctx, userID, sessionKey, body)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.AddCredential(ctx, userID, *cred); err != nil {
-		return nil, err
-	}
-	// Only now — after a fresh passkey is durably enrolled — clear the recovery
-	// requirement so normal-scope sessions become available again.
-	if err := s.store.SetRecoveryComplete(ctx, userID); err != nil {
+	if err := s.store.ReplaceCredentialsForRecovery(ctx, userID, *cred); err != nil {
 		return nil, err
 	}
 	return cred, nil

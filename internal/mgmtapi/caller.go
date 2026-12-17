@@ -30,6 +30,10 @@ type CallerSessionSource interface {
 	SessionID(ctx context.Context) string
 }
 
+type RecoveryEnrollmentSource interface {
+	IsRecoveryEnrollment(ctx context.Context) bool
+}
+
 // callerID resolves the authenticated caller for a user-scoped endpoint. It
 // reads from s.callerSource (set by the BFF session middleware via the context)
 // and, when the caller is absent, writes the standard 401 envelope and returns

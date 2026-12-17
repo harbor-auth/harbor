@@ -1,0 +1,161 @@
+package mgmtapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+type protocolFake struct {
+	startHash     string
+	startEmail    string
+	proof         RecoveryProofSubmission
+	proofHash     string
+	finishHash    string
+	cancelConfirm int
+	cancelErr     error
+}
+
+func (f *protocolFake) Start(_ context.Context, _, hash, email, _ string) error {
+	f.startHash, f.startEmail = hash, email
+	return nil
+}
+func (f *protocolFake) Status(_ context.Context, _, _ string) (RecoveryPublicStatus, error) {
+	return RecoveryPublicStatus{State: "pending"}, nil
+}
+func (f *protocolFake) ConfirmCancellation(_ context.Context, _, _ string) error {
+	f.cancelConfirm++
+	return f.cancelErr
+}
+func (f *protocolFake) VerifyProofs(_ context.Context, _, hash string, proof RecoveryProofSubmission) error {
+	f.proofHash, f.proof = hash, proof
+	return nil
+}
+func (f *protocolFake) BeginReplacement(_ context.Context, _, _ string) (json.RawMessage, error) {
+	return json.RawMessage(`{"publicKey":{"challenge":"challenge"}}`), nil
+}
+func (f *protocolFake) FinishReplacement(_ context.Context, _, hash string, _ []byte) error {
+	f.finishHash = hash
+	return nil
+}
+
+func recoveryMutationRequest(method, target, body string) *http.Request {
+	r := httptest.NewRequest(method, target, strings.NewReader(body))
+	r.Header.Set("Origin", "https://harbor.example")
+	r.Host = "harbor.example"
+	r.Header.Set("Content-Type", "application/json")
+	return r
+}
+
+func TestPostRecoveryStartSetsHashedBrowserBinding(t *testing.T) {
+	flow := &protocolFake{}
+	s := newTestServer(nil).WithRecoveryProtocol(flow)
+	rec := httptest.NewRecorder()
+	s.PostRecoveryStart(rec, recoveryMutationRequest(http.MethodPost, "/recovery/start", `{"email":"person@example.com"}`))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != RecoveryBrowserCookieName || !cookies[0].HttpOnly || !cookies[0].Secure || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("recovery cookie = %#v", cookies)
+	}
+	if flow.startHash == "" || flow.startHash == cookies[0].Value {
+		t.Fatal("service must receive a one-way hash, never the browser cookie")
+	}
+	if flow.startEmail != "person@example.com" {
+		t.Fatalf("start email=%q", flow.startEmail)
+	}
+	if strings.Contains(rec.Body.String(), "person@example.com") {
+		t.Fatalf("start response disclosed account identifier: %s", rec.Body.String())
+	}
+}
+
+func TestRecoveryProofRequiresSameBrowserAndSubmitsAllProofsTogether(t *testing.T) {
+	flow := &protocolFake{}
+	s := newTestServer(nil).WithRecoveryProtocol(flow)
+	r := recoveryMutationRequest(http.MethodPost, "/recovery/proof", `{"proofs":[{"method":"totp","code":"app"},{"method":"recovery_code","code":"saved"}]}`)
+	r.AddCookie(&http.Cookie{Name: RecoveryBrowserCookieName, Value: "browser-secret"})
+	rec := httptest.NewRecorder()
+	s.PostRecoveryProof(rec, r)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(flow.proof.Proofs) != 2 || flow.proof.Proofs[0].Method != "totp" || flow.proof.Proofs[1].Method != "recovery_code" {
+		t.Fatalf("proofs were not submitted together: %+v", flow.proof)
+	}
+	if flow.proofHash != recoveryBrowserHash("browser-secret") {
+		t.Fatal("proof was not bound to the starting browser cookie")
+	}
+}
+
+func TestRecoveryProofRejectsSameCodeTwiceBeforeService(t *testing.T) {
+	flow := &protocolFake{}
+	s := newTestServer(nil).WithRecoveryProtocol(flow)
+	r := recoveryMutationRequest(http.MethodPost, "/recovery/proof", `{"proofs":[{"method":"email","code":"ABCD-1234"},{"method":"email","code":"abcd1234"}]}`)
+	r.AddCookie(&http.Cookie{Name: RecoveryBrowserCookieName, Value: "browser-secret"})
+	rec := httptest.NewRecorder()
+	s.PostRecoveryProof(rec, r)
+	if rec.Code != http.StatusBadRequest || flow.proofHash != "" {
+		t.Fatalf("status=%d service hash=%q body=%s", rec.Code, flow.proofHash, rec.Body.String())
+	}
+}
+
+func TestRecoveryCancelConfirmationIsUniform(t *testing.T) {
+	flow := &protocolFake{}
+	s := newTestServer(nil).WithRecoveryProtocol(flow)
+	r := recoveryMutationRequest(http.MethodPost, "/recovery/cancel-confirmation", `{"confirmation_token":"opaque"}`)
+	rec := httptest.NewRecorder()
+	s.PostRecoveryCancelConfirmation(rec, r)
+	if rec.Code != http.StatusAccepted || flow.cancelConfirm != 1 {
+		t.Fatalf("cancel status=%d body=%s confirms=%d", rec.Code, rec.Body.String(), flow.cancelConfirm)
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"processed"`) {
+		t.Fatalf("unexpected cancellation response: %s", rec.Body.String())
+	}
+}
+
+func TestRecoveryCancellationFailsClosedWhenStoreUnavailable(t *testing.T) {
+	flow := &protocolFake{cancelErr: http.ErrNoCookie}
+	s := newTestServer(nil).WithRecoveryProtocol(flow)
+	r := recoveryMutationRequest(http.MethodPost, "/recovery/cancel-confirmation", `{"confirmation_token":"opaque"}`)
+	rec := httptest.NewRecorder()
+	s.PostRecoveryCancelConfirmation(rec, r)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s, want 503", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRecoveryReplacementReusesAndClearsBrowserCookie(t *testing.T) {
+	flow := &protocolFake{}
+	s := newTestServer(nil).WithRecoveryProtocol(flow)
+	r := recoveryMutationRequest(http.MethodPost, "/recovery/replacement/finish", `{}`)
+	r.AddCookie(&http.Cookie{Name: RecoveryBrowserCookieName, Value: "same-browser"})
+	rec := httptest.NewRecorder()
+	s.PostRecoveryReplacementFinish(rec, r)
+	if rec.Code != http.StatusOK || flow.finishHash != recoveryBrowserHash("same-browser") {
+		t.Fatalf("finish status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	cleared := false
+	for _, cookie := range rec.Result().Cookies() {
+		if cookie.Name == RecoveryBrowserCookieName && cookie.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatal("successful replacement must clear the recovery cookie")
+	}
+}
+
+func TestRecoveryMutationsRequireOrigin(t *testing.T) {
+	flow := &protocolFake{}
+	s := newTestServer(nil).WithRecoveryProtocol(flow)
+	r := httptest.NewRequest(http.MethodPost, "/recovery/start", strings.NewReader(`{"email":"a@example.com"}`))
+	rec := httptest.NewRecorder()
+	s.PostRecoveryStart(rec, r)
+	if rec.Code != http.StatusForbidden || flow.startHash != "" {
+		t.Fatalf("status=%d start hash=%q", rec.Code, flow.startHash)
+	}
+}

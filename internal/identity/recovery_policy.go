@@ -19,6 +19,7 @@ const (
 )
 
 var ErrInvalidRecoveryPolicy = errors.New("identity: invalid recovery policy")
+var ErrRecoveryProofCombination = errors.New("identity: invalid recovery proof combination")
 
 type RecoveryPolicy string
 
@@ -27,6 +28,48 @@ const (
 	RecoveryPolicyProtected        RecoveryPolicy = "protected"
 	RecoveryPolicyBusinessTwoEmail RecoveryPolicy = "business_two_email"
 )
+
+type RecoveryProofKind string
+
+const (
+	RecoveryProofEmail     RecoveryProofKind = "email"
+	RecoveryProofTOTP      RecoveryProofKind = "totp"
+	RecoveryProofSavedCode RecoveryProofKind = "recovery_code"
+)
+
+// ValidateRecoveryProofCombination applies the proof-count and timing rules
+// after individual proofs have been verified. The caller must set distinct
+// email contacts only when the two submitted email codes match different
+// preverified contacts attached to this request.
+func ValidateRecoveryProofCombination(policy RecoveryPolicy, kinds []RecoveryProofKind, holdElapsed, distinctEmailContacts bool) error {
+	if len(kinds) == 1 && policy == RecoveryPolicyEmail && kinds[0] == RecoveryProofEmail && holdElapsed {
+		return nil
+	}
+	if len(kinds) != 2 {
+		return ErrRecoveryProofCombination
+	}
+	for _, kind := range kinds {
+		if kind != RecoveryProofEmail && kind != RecoveryProofTOTP && kind != RecoveryProofSavedCode {
+			return ErrRecoveryProofCombination
+		}
+	}
+	if kinds[0] == kinds[1] && (policy != RecoveryPolicyBusinessTwoEmail || kinds[0] != RecoveryProofEmail) {
+		return ErrRecoveryProofCombination
+	}
+	if policy == RecoveryPolicyProtected {
+		return nil
+	}
+	if policy == RecoveryPolicyBusinessTwoEmail {
+		if kinds[0] == RecoveryProofEmail && kinds[1] == RecoveryProofEmail {
+			if holdElapsed && distinctEmailContacts {
+				return nil
+			}
+			return ErrRecoveryProofCombination
+		}
+		return nil
+	}
+	return ErrRecoveryProofCombination
+}
 
 // ValidateRecoveryPolicy fails closed for unknown persisted values and keeps
 // the business-only two-inbox option from being applied to personal accounts.

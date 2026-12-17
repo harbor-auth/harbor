@@ -84,6 +84,22 @@ func (s *InMemoryStore) SetRecoveryComplete(_ context.Context, userID []byte) er
 	return nil
 }
 
+func (s *InMemoryStore) ReplaceCredentialsForRecovery(_ context.Context, userID []byte, cred gowebauthn.Credential) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user, ok := s.users[string(userID)]
+	if !ok {
+		return ErrUserNotFound
+	}
+	if len(user.credentials) == 0 {
+		return ErrRecoveryRequiresExistingCredential
+	}
+	user.credentials = []gowebauthn.Credential{cred}
+	s.users[string(userID)] = user
+	s.recoveryCleared[string(userID)] = true
+	return nil
+}
+
 func (s *InMemoryStore) RecoveryCleared(userID []byte) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

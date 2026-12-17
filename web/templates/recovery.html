@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recover your Harbor account</title>
+<style>
+*{box-sizing:border-box}body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f5f5f5;color:#111;margin:0;min-height:100vh}.nav{background:#1a1a2e;color:#fff;padding:1rem 2rem}.container{max-width:480px;margin:3rem auto;padding:0 1rem}.card{background:#fff;border-radius:8px;padding:2rem;box-shadow:0 1px 3px #0001}h1{font-size:1.35rem}p{line-height:1.55;color:#555}label{display:block;font-weight:600;margin:.9rem 0 .35rem}input,select{width:100%;padding:.7rem;border:1px solid #aaa;border-radius:5px;font:inherit}.button{width:100%;margin-top:1rem;padding:.75rem;border:0;border-radius:5px;background:#1a1a2e;color:#fff;font:inherit;font-weight:600;cursor:pointer}.button:disabled{opacity:.55}#status{min-height:1.5rem;margin-top:1rem;color:#444}#status.error{color:#a32222}[hidden]{display:none!important}.warning{padding:.75rem;background:#fff6dd;border-radius:5px}
+</style>
+</head>
+<body>
+<nav class="nav">⚓ Harbor</nav>
+<main class="container"><section class="card">
+<h1>Recover your account</h1>
+<p>Recovery is for when you have lost every passkey. If you still have a passkey, <a href="/signin">sign in normally</a> and update your keys in Security.</p>
+<form id="start-form">
+<label for="account-email">Harbor account email</label><input id="account-email" type="email" autocomplete="email" required>
+<label for="backup-email">Recovery email, if you are using one</label><input id="backup-email" type="email" autocomplete="email">
+<button class="button" type="submit">Start recovery</button>
+</form>
+<section id="proof-section" hidden>
+<p id="pending-copy">If recovery is available, Harbor will send an alert. Check back here for the next step.</p>
+<label for="first-method">First proof</label><select id="first-method"><option value="email">Email</option><option value="totp">Authenticator app</option><option value="recovery_code">Saved recovery code</option></select>
+<label for="first-code">First proof code</label><input id="first-code" autocomplete="one-time-code">
+<label for="second-method">Second proof, when required</label><select id="second-method"><option value="">No second proof</option><option value="email">Email</option><option value="totp">Authenticator app</option><option value="recovery_code">Saved recovery code</option></select>
+<label for="second-code">Second proof code</label><input id="second-code" autocomplete="one-time-code">
+<button id="verify-button" class="button" type="button">Verify proofs</button>
+</section>
+<section id="replacement-section" hidden>
+<p class="warning">Replacing your passkeys retires every previous passkey and signs you out of Harbor and Cloud. Afterward, sign in again with the new passkey.</p>
+<button id="replace-button" class="button" type="button">Register one replacement passkey</button>
+</section>
+<p id="status" role="status" aria-live="polite"></p>
+<p><a href="/signin">Return to sign in</a></p>
+</section></main>
+<script>
+(function(){
+  "use strict";
+  var statusEl=document.getElementById("status"), proofSection=document.getElementById("proof-section"), replacementSection=document.getElementById("replacement-section"), timer;
+  function status(text,error){statusEl.textContent=text;statusEl.classList.toggle("error",!!error);}
+  function post(path,body){return fetch(path,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});}
+  function b64ToBuffer(s){var n=s.replace(/-/g,"+").replace(/_/g,"/");n+="=".repeat((4-n.length%4)%4);var b=atob(n),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a.buffer;}
+  function bufferToB64(b){var a=new Uint8Array(b),s="";for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/g,"");}
+  function decodeCreation(o){var p=o.publicKey||o;p.challenge=b64ToBuffer(p.challenge);if(p.user&&p.user.id)p.user.id=b64ToBuffer(p.user.id);if(Array.isArray(p.excludeCredentials))p.excludeCredentials=p.excludeCredentials.map(function(c){return Object.assign({},c,{id:b64ToBuffer(c.id)});});return p;}
+  function encodeAttestation(c){var r=c.response;return {id:c.id,rawId:bufferToB64(c.rawId),type:c.type,response:{clientDataJSON:bufferToB64(r.clientDataJSON),attestationObject:bufferToB64(r.attestationObject),transports:typeof r.getTransports==="function"?r.getTransports():[]}};}
+  function poll(){fetch("/recovery/status",{credentials:"same-origin"}).then(function(r){return r.json();}).then(function(x){if(x.state==="verified"){proofSection.hidden=true;replacementSection.hidden=false;status("Your proofs are verified. Register one replacement passkey.");return;}if(x.state==="waiting"&&x.wait_until){document.getElementById("pending-copy").textContent="The recovery hold is still active. You may continue after "+new Date(x.wait_until).toLocaleTimeString()+".";}timer=setTimeout(poll,5000);}).catch(function(){timer=setTimeout(poll,8000);});}
+  document.getElementById("start-form").addEventListener("submit",function(e){e.preventDefault();var email=document.getElementById("account-email").value,backup=document.getElementById("backup-email").value;post("/recovery/start",{email:email,recovery_email:backup}).then(function(r){if(!r.ok)throw Error();proofSection.hidden=false;status("If that account can use recovery, instructions are on the way. This page is bound to this browser.");poll();}).catch(function(){status("Recovery is temporarily unavailable. Try again later.",true);});});
+  document.getElementById("verify-button").addEventListener("click",function(){var proofs=[{method:document.getElementById("first-method").value,code:document.getElementById("first-code").value}];var secondMethod=document.getElementById("second-method").value,secondCode=document.getElementById("second-code").value;if(secondMethod&&secondCode)proofs.push({method:secondMethod,code:secondCode});post("/recovery/proof",{proofs:proofs}).then(function(r){if(!r.ok)throw Error();proofSection.hidden=true;replacementSection.hidden=false;status("Your proofs are verified. Register one replacement passkey.");}).catch(function(){status("We could not verify those proofs. Check the codes and try again.",true);});});
+  document.getElementById("replace-button").addEventListener("click",function(){var button=this;button.disabled=true;post("/recovery/replacement/begin",{}).then(function(r){if(!r.ok)throw Error();return r.json();}).then(function(o){return navigator.credentials.create({publicKey:decodeCreation(o)});}).then(function(c){if(!c)throw Error();return post("/recovery/replacement/finish",encodeAttestation(c));}).then(function(r){if(!r.ok)throw Error();status("Passkey replaced. Sign in again with your new passkey.");setTimeout(function(){window.location.assign("/signin");},1000);}).catch(function(){button.disabled=false;status("We could not register the replacement passkey. Try again while this request is active.",true);});});
+})();
+</script>
+</body>
+</html>

@@ -11,8 +11,9 @@ import (
 // Sentinel errors from the stores. Handlers map these to HTTP status codes
 // (handlers.go) with PII-free messages (docs/DESIGN.md §6.5).
 var (
-	ErrUserNotFound    = errors.New("webauthn: user not found")
-	ErrSessionNotFound = errors.New("webauthn: session not found or expired")
+	ErrUserNotFound                       = errors.New("webauthn: user not found")
+	ErrSessionNotFound                    = errors.New("webauthn: session not found or expired")
+	ErrRecoveryRequiresExistingCredential = errors.New("webauthn: recovery requires an existing passkey")
 	// ErrSignCountRegression is returned when a credential update would move the
 	// signature counter backwards (or not forward) — a clone signal that must
 	// never be persisted (docs/DESIGN.md §3.1).
@@ -47,6 +48,9 @@ type Store interface {
 	// session, so the account stays fenced to enrollment-only until recovery is
 	// genuinely completed (REQ-005, docs/DESIGN.md §11.1).
 	SetRecoveryComplete(ctx context.Context, userID []byte) error
+	// ReplaceCredentialsForRecovery atomically installs one replacement passkey,
+	// retires every previous passkey and clears the recovery-required flag.
+	ReplaceCredentialsForRecovery(ctx context.Context, userID []byte, cred gowebauthn.Credential) error
 }
 
 // SessionStore holds the WebAuthn SessionData (challenge + parameters) between
