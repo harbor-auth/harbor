@@ -188,7 +188,58 @@ func (s *Server) GetRecoveryCancelConfirmation(w http.ResponseWriter, r *http.Re
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	const page = `<!doctype html><html><head><meta charset="utf-8"><title>Cancel Harbor recovery</title></head><body><main><h1>Cancel this recovery request?</h1><p>Confirming will stop this request. Opening this page has not changed your account.</p><form method="post" action="/recovery/cancel-confirmation"><input type="hidden" name="confirmation_token" value="{{.}}"><button type="submit">Cancel recovery</button></form></main></body></html>`
+	const page = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Cancel Harbor recovery</title></head>
+<body>
+<main>
+  <h1>Cancel this recovery request?</h1>
+  <p>Confirming will stop this request. Opening this page has not changed your account.</p>
+  <form id="cancel-form" method="post" action="/recovery/cancel-confirmation">
+    <input type="hidden" name="confirmation_token" value="{{.}}">
+    <button id="cancel-button" type="submit">Cancel recovery</button>
+  </form>
+  <p id="cancel-status" aria-live="polite"></p>
+</main>
+<script>
+(function () {
+  "use strict";
+  var form = document.getElementById("cancel-form");
+  var button = document.getElementById("cancel-button");
+  var status = document.getElementById("cancel-status");
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    button.disabled = true;
+    status.textContent = "";
+    fetch(form.action, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Accept": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: new URLSearchParams(new FormData(form))
+    }).then(function (response) {
+      if (response.status !== 202) {
+        throw new Error("cancel");
+      }
+      return response.json();
+    }).then(function (result) {
+      if (!result || result.status !== "processed") {
+        throw new Error("cancel");
+      }
+      status.setAttribute("role", "status");
+      status.textContent = "Recovery canceled. Your passkey was not changed.";
+    }).catch(function () {
+      status.setAttribute("role", "alert");
+      status.textContent = "We couldn’t cancel this request. It may have expired or already been used.";
+      button.disabled = false;
+    });
+  });
+})();
+</script>
+</body>
+</html>`
 	if err := template.Must(template.New("recovery-cancel").Parse(page)).Execute(w, token); err != nil {
 		return
 	}
