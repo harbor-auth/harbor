@@ -66,6 +66,11 @@ func TestHelmSecurityContract(t *testing.T) {
 }
 
 func TestRegionalRecoveryHelmSourceContract(t *testing.T) {
+	assertRegionalRecoveryHelmSourceContract(t)
+}
+
+func assertRegionalRecoveryHelmSourceContract(t *testing.T) {
+	t.Helper()
 	values, err := os.ReadFile(filepath.Join("..", "helm", "values.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +121,8 @@ func TestRegionalRecoveryHelmSourceContract(t *testing.T) {
 func TestRegionalRecoveryHelmEnabledRender(t *testing.T) {
 	path := os.Getenv("HELM_RECOVERY_RENDERED")
 	if path == "" {
-		t.Skip("set HELM_RECOVERY_RENDERED to the chart render with regionalRecovery.enabled=true")
+		assertRegionalRecoveryHelmSourceContract(t)
+		return
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {

@@ -211,13 +211,17 @@ jobs:
           # CI renders need an explicit throwaway key; production defaults stay empty.
           test_user_dek_kek="$(openssl rand -hex 32)"
           test_signup_identifier_key="$(openssl rand -hex 32)"
+          test_recovery_proxy_token="$(openssl rand -hex 32)"
           helm lint deploy/helm/ ${{ matrix.helm-args }} --set-string global.userDekKekSecret="$test_user_dek_kek" --set-string mgmt.secrets.signupIdentifierKey="$test_signup_identifier_key"
           helm template harbor deploy/helm/ ${{ matrix.helm-args }} --set-string global.userDekKekSecret="$test_user_dek_kek" --set-string mgmt.secrets.signupIdentifierKey="$test_signup_identifier_key" > rendered.yaml
+          helm template harbor deploy/helm/ ${{ matrix.helm-args }} --set regionalRecovery.enabled=true --set-string regionalRecovery.businessClientID=contract-test-client --set-string regionalRecovery.cancellationURL=https://auth.example.test/recovery/cancel-confirmation --set-string mgmt.cloudIntegration.hotProxyToken="$test_recovery_proxy_token" --set-string global.userDekKekSecret="$test_user_dek_kek" --set-string mgmt.secrets.signupIdentifierKey="$test_signup_identifier_key" > recovery-rendered.yaml
           ruby -e 'require "yaml"; YAML.load_stream(File.read(ARGV.fetch(0)))' rendered.yaml
+          ruby -e 'require "yaml"; YAML.load_stream(File.read(ARGV.fetch(0)))' recovery-rendered.yaml
 
       - name: Assert Helm and raw deployment security contracts
         env:
           HELM_RENDERED: ${{ github.workspace }}/rendered.yaml
+          HELM_RECOVERY_RENDERED: ${{ github.workspace }}/recovery-rendered.yaml
         run: go test ./deploy/contract
 
       - name: Assert production hybrid TLS configuration
