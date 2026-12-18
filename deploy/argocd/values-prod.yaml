@@ -6,6 +6,10 @@
 # in checked pull requests. Review signatures and source provenance before merge.
 # The all-zero bootstrap digests deliberately resolve to no image; production
 # remains fail-closed until the first successful signed publish replaces them.
+# Regional account recovery is intentionally left at the chart default
+# (regionalRecovery.enabled=false). The separately reviewed
+# recovery-prod-override.yaml is not an Application input; see
+# deploy/helm/README.md for the gated operator activation procedure.
 
 global:
   # Pull credential for the private GHCR packages. Created out of band on the
