@@ -162,3 +162,8 @@ userDEK:
   legacyReadEnabled: false
   writeExternalEnabled: true
   mgmtRole: harbor-mgmt
+
+regionalRecovery:
+  enabled: true
+  businessClientID: harbor-cloud-portal
+  cancellationURL: https://auth.harborauth.com/recovery/cancel-confirmation
