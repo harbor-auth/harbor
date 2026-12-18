@@ -38,3 +38,11 @@ PR #177.
 2. Wire enablement and the Cloud business client ID to Hot; wire enablement and cancellation URL to Management. Require service TLS when recovery is enabled, use the internal management Service DNS name, and keep the shared proxy token in Secrets only.
 3. Require the shared proxy token when either Cloud integration or recovery is enabled, and add only Hot-to-Management pod-port egress when recovery is enabled.
 4. Extend Helm contract checks for default-off and enabled TLS/secret/policy wiring; run focused Go and chart validation, then commit and push.
+
+## Task 2: Route recovery APIs and security settings
+
+- Replace the broad `/recovery` management prefix with exact routing for legacy signup recovery endpoints and regional recovery operation endpoints.
+- Send regional operations, including cancellation preview and confirmation, to Harbor Hot; retain `/recovery` landing and legacy signup APIs on Harbor Mgmt.
+- Route `/security/recovery` and its authenticated subpaths to Harbor Mgmt.
+- Extend rendered ingress contract assertions for exactness, methods, destinations, and legacy compatibility; update deployment topology documentation.
+- Run focused contract tests and relevant chart render checks, then commit and push.

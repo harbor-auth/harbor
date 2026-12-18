@@ -24,7 +24,7 @@ func TestRawSecurityContract(t *testing.T) {
 	objects := loadFiles(t, filepath.Join("..", "k8s", "*.yaml"))
 	assertWorkloadContract(t, "raw", objects)
 	assertRuntimeConfigurationContract(t, objects, true)
-	assertPublicLoginRoute(t, objects)
+	assertPublicLoginRoute(t, objects, false)
 }
 
 func TestHelmSecurityContract(t *testing.T) {
@@ -59,7 +59,7 @@ func TestHelmSecurityContract(t *testing.T) {
 	// but the rendered Secret must expose every exact runtime key.
 	assertRuntimeConfigurationContract(t, objects, false)
 	assertEnvNameParity(t, loadFiles(t, filepath.Join("..", "k8s", "*.yaml")), objects)
-	assertPublicLoginRoute(t, objects)
+	assertPublicLoginRoute(t, objects, true)
 	assertServiceAccountsExist(t, objects)
 	assertConfigMapData(t, objects)
 	assertRegionalRecoveryHelmContract(t, objects, false)
@@ -328,7 +328,7 @@ func assertServiceAccountsExist(t *testing.T, objects []object) {
 	}
 }
 
-func assertPublicLoginRoute(t *testing.T, objects []object) {
+func assertPublicLoginRoute(t *testing.T, objects []object, regionalRecovery bool) {
 	t.Helper()
 	ingress := find(t, objects, "Ingress", "harbor-hot")
 	snippet := pathString(t, ingress, "metadata", "annotations", "nginx.ingress.kubernetes.io/server-snippet")
@@ -360,17 +360,90 @@ func assertPublicLoginRoute(t *testing.T, objects []object) {
 		"/compliance":      "harbor-mgmt",
 		"/byo-domains":     "harbor-mgmt",
 	}
+	if regionalRecovery {
+		for path, service := range map[string]string{
+			"/recovery/codes": "harbor-mgmt", "/recovery/acknowledge": "harbor-mgmt",
+			"/recovery/factors": "harbor-mgmt", "/recovery/begin": "harbor-mgmt",
+			"/recovery/complete": "harbor-mgmt", "/recovery/start": "harbor-hot",
+			"/recovery/status": "harbor-hot", "/recovery/cancel-confirmation": "harbor-hot",
+			"/recovery/proof": "harbor-hot", "/recovery/replacement/begin": "harbor-hot",
+			"/recovery/replacement/finish": "harbor-hot", "/business/recovery/eligibility": "harbor-hot",
+			"/security/recovery": "harbor-mgmt",
+		} {
+			want[path] = service
+		}
+	}
 	for _, item := range paths {
 		path, ok := asObject(item)
 		if !ok {
 			t.Fatal("public ingress path is not a map")
 		}
 		name := pathString(t, path, "backend", "service", "name")
+		if regionalRecovery && (path["path"] == "/recovery" || strings.HasPrefix(fmt.Sprint(path["path"]), "/recovery/") || path["path"] == "/business/recovery/eligibility") {
+			if path["pathType"] != "Exact" {
+				t.Errorf("regional or legacy recovery route %q pathType = %v, want Exact", path["path"], path["pathType"])
+			}
+		}
+		if regionalRecovery && path["path"] == "/security/recovery" && path["pathType"] != "Prefix" {
+			t.Errorf("security settings route pathType = %v, want Prefix", path["pathType"])
+		}
 		delete(want, matchingRoute(fmt.Sprint(path["path"]), name, want))
 	}
 	if len(want) != 0 {
 		t.Fatalf("public ingress routes missing or incorrect: %v", want)
 	}
+	// Ingress routing is method agnostic. Assert every public legacy and
+	// regional method/path contract, including both cancellation operations.
+	if regionalRecovery {
+		contracts := []struct{ method, path, service string }{
+			{"GET", "/recovery", "harbor-mgmt"},
+			{"POST", "/recovery/codes", "harbor-mgmt"},
+			{"POST", "/recovery/acknowledge", "harbor-mgmt"},
+			{"GET", "/recovery/factors", "harbor-mgmt"},
+			{"POST", "/recovery/begin", "harbor-mgmt"},
+			{"POST", "/recovery/complete", "harbor-mgmt"},
+			{"POST", "/recovery/start", "harbor-hot"},
+			{"GET", "/recovery/status", "harbor-hot"},
+			{"GET", "/recovery/cancel-confirmation", "harbor-hot"},
+			{"POST", "/recovery/cancel-confirmation", "harbor-hot"},
+			{"POST", "/recovery/proof", "harbor-hot"},
+			{"POST", "/recovery/replacement/begin", "harbor-hot"},
+			{"POST", "/recovery/replacement/finish", "harbor-hot"},
+			{"POST", "/business/recovery/eligibility", "harbor-hot"},
+			{"GET", "/security/recovery", "harbor-mgmt"},
+			{"GET", "/security/recovery/state", "harbor-mgmt"},
+			{"POST", "/security/recovery/contact", "harbor-mgmt"},
+			{"POST", "/security/recovery/contact/verify", "harbor-mgmt"},
+			{"POST", "/security/recovery/owner/assertion/begin", "harbor-mgmt"},
+			{"POST", "/security/recovery/owner/assertion/finish", "harbor-mgmt"},
+		}
+		for _, contract := range contracts {
+			if actual := ingressServiceForRequest(t, paths, contract.path); actual != contract.service {
+				t.Errorf("%s %s routes to %s, want %s", contract.method, contract.path, actual, contract.service)
+			}
+		}
+	}
+}
+
+func ingressServiceForRequest(t *testing.T, paths []any, requestPath string) string {
+	t.Helper()
+	bestLength := -1
+	service := ""
+	for _, item := range paths {
+		path, ok := asObject(item)
+		if !ok {
+			continue
+		}
+		routePath := fmt.Sprint(path["path"])
+		pathType := fmt.Sprint(path["pathType"])
+		matches := pathType == "Exact" && requestPath == routePath
+		matches = matches || (pathType == "Prefix" && (routePath == "/" || requestPath == routePath || strings.HasPrefix(requestPath, strings.TrimSuffix(routePath, "/")+"/")))
+		if matches && len(routePath) > bestLength {
+			bestLength = len(routePath)
+			service = pathString(t, path, "backend", "service", "name")
+		}
+	}
+	return service
 }
 
 func matchingRoute(path, service string, want map[string]string) string {

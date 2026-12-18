@@ -10,7 +10,8 @@ Reference deployment artifacts for self-hosters.
 
 The Browser-Facing BFF (passkey login ceremony, `/login`, `/login/complete`,
 plus the public signup/sign-in surface — `/signup*`, `/signin`, `/enroll`,
-`/webauthn/*`, `/recovery/*` — see
+`/webauthn/*`, legacy signup recovery endpoints, and authenticated
+`/security/recovery` settings — see
 [docs/design/product/signup-cta-contract.md](../docs/design/product/signup-cta-contract.md))
 uses cookies with the `__Host-` prefix. This prefix forces `Path=/` and
 prohibits a `Domain` attribute, which means **the cookie cannot span two
@@ -21,8 +22,9 @@ binaries** via path-routed ingress. `harbor-mgmt` serves every pre-session and
 BFF-session path — not just `/login*` — so a path-routing ingress must send
 the browser prefixes and authenticated user API prefixes (`/mfa`,
 `/audit-events`, `/consent-grants`, `/relay-addresses`, `/compliance`,
-`/byo-domains`) to `harbor-mgmt`, with everything else falling through
-to `harbor-hot`:
+`/byo-domains` and `/security/recovery`) to `harbor-mgmt`. Regional recovery
+operations use exact paths through `harbor-hot`, which adds the private proxy
+header only on its authenticated service-to-service request:
 
 ```
 https://auth.example.com/login*     → harbor-mgmt  (BFF / passkey ceremony)
@@ -30,7 +32,14 @@ https://auth.example.com/signup*    → harbor-mgmt  (public signup journey)
 https://auth.example.com/signin     → harbor-mgmt  (public sign-in entry point)
 https://auth.example.com/enroll     → harbor-mgmt  (enrollment session)
 https://auth.example.com/webauthn/* → harbor-mgmt  (WebAuthn ceremonies)
-https://auth.example.com/recovery/* → harbor-mgmt  (recovery codes/ack)
+https://auth.example.com/recovery                    → harbor-mgmt  (recovery landing)
+https://auth.example.com/recovery/{codes,acknowledge,factors,begin,complete}
+                                      → harbor-mgmt  (legacy signup recovery)
+https://auth.example.com/recovery/{start,status,proof,replacement/*}
+                                      → harbor-hot   (regional recovery API)
+https://auth.example.com/recovery/cancel-confirmation
+                                      → harbor-hot   (GET preview and POST confirmation)
+https://auth.example.com/security/recovery*           → harbor-mgmt (authenticated settings)
 https://auth.example.com/*          → harbor-hot   (OIDC hot path)
 ```
 
@@ -53,10 +62,10 @@ path-routing ingress (see `deploy/helm/templates/ingress.yaml` and
 `deploy/k8s/ingress.yaml` for a starting point) or place both services behind a
 reverse proxy on a shared hostname.
 
-The example manifests referenced above (`deploy/k8s/ingress.yaml`,
-`deploy/helm/templates/ingress.yaml`) route the full prefix list above —
-`/login`, `/signup`, `/signin`, `/enroll`, `/webauthn`, and `/recovery` — to
-`harbor-mgmt`, with everything else falling through to `harbor-hot`.
+The Helm ingress uses exact routes for regional and legacy recovery endpoints;
+it does not expose a broad `/recovery` prefix. The raw example manifest remains
+a minimal scaffold and should be updated to match this routing before enabling
+regional recovery there.
 
 ### AUTHORIZE_COMPLETE_URL
 

@@ -1,7 +1,8 @@
 {{- if .Values.ingress.enabled }}
 # Ingress: the shared public origin routes the BFF login paths and the
 # public signup/sign-in surface (/signup*, /signin, /enroll, /webauthn/*,
-# /recovery/*, /dashboard*) to harbor-mgmt; every other path goes to
+# legacy recovery and authenticated security settings to harbor-mgmt; regional
+# recovery operations go to harbor-hot; every other path goes to
 # harbor-hot. Authenticated user-management routes share this origin;
 # privileged /admin and RP registration APIs remain outside these routes.
 #
@@ -83,7 +84,37 @@ spec:
                 name: {{ include "harbor.fullname" . }}-mgmt
                 port:
                   number: 80
+          # Keep the legacy signup recovery surface on Management. These are
+          # exact routes so the regional recovery API below cannot be captured
+          # by a broad /recovery prefix.
           - path: /recovery
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "harbor.fullname" . }}-mgmt
+                port:
+                  number: 80
+          {{ range $path := list "/recovery/codes" "/recovery/acknowledge" "/recovery/factors" "/recovery/begin" "/recovery/complete" }}
+          - path: {{ $path }}
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "harbor.fullname" $ }}-mgmt
+                port:
+                  number: 80
+          {{ end }}
+          # These are public regional operations. The browser never supplies
+          # MGMT_HOT_PROXY_TOKEN; only Hot adds it on its private mTLS hop.
+          {{ range $path := list "/recovery/start" "/recovery/status" "/recovery/cancel-confirmation" "/recovery/proof" "/recovery/replacement/begin" "/recovery/replacement/finish" "/business/recovery/eligibility" }}
+          - path: {{ $path }}
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "harbor.fullname" $ }}-hot
+                port:
+                  number: 80
+          {{ end }}
+          - path: /security/recovery
             pathType: Prefix
             backend:
               service:
