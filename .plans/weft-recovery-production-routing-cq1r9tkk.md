@@ -31,3 +31,10 @@ PR #177.
 - Mount public recovery operations only when regional recovery is enabled; retain retired legacy endpoints and authenticated recovery settings.
 - Remove the BFF cancellation preview route and test the protected GET/POST cancellation flow through the registered handler.
 - Run focused Go tests, commit, rebase from origin, and push.
+
+## Task 8: Default-off recovery Helm configuration
+
+1. Add a top-level `regionalRecovery.enabled` switch (false by default), with hot management URL and management cancellation URL settings.
+2. Wire enablement and the Cloud business client ID to Hot; wire enablement and cancellation URL to Management. Require service TLS when recovery is enabled, use the internal management Service DNS name, and keep the shared proxy token in Secrets only.
+3. Require the shared proxy token when either Cloud integration or recovery is enabled, and add only Hot-to-Management pod-port egress when recovery is enabled.
+4. Extend Helm contract checks for default-off and enabled TLS/secret/policy wiring; run focused Go and chart validation, then commit and push.

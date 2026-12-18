@@ -31,6 +31,11 @@ data:
   # REGION binds this instance's RP origin host to a region so the fail-closed
   # region middleware resolves it (harbor-mgmt refuses to boot otherwise).
   REGION: {{ .Values.region | default "EU" | quote }}
+  {{- if .Values.regionalRecovery.enabled }}
+  {{- if not .Values.global.serviceTLS.enabled }}{{ fail "global.serviceTLS.enabled is required when regionalRecovery is enabled" }}{{- end }}
+  REGIONAL_RECOVERY_ENABLED: "true"
+  REGIONAL_RECOVERY_CANCEL_URL: {{ required "regionalRecovery.cancellationURL is required when regionalRecovery is enabled" .Values.regionalRecovery.cancellationURL | quote }}
+  {{- end }}
   KMS_KEY_MAP: {{ required "kmsKeyMap is required in production" .Values.kmsKeyMap | quote }}
   {{- if eq .Values.userDEK.provider "openbao" }}
   OPENBAO_ADDR: {{ required "hot.kms.openbao.address is required for user DEKs" .Values.hot.kms.openbao.address | quote }}

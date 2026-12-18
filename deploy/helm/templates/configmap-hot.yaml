@@ -31,6 +31,14 @@ data:
   # REGION binds the issuer host to a region so the fail-closed region
   # middleware resolves /authorize and /token (docs/DESIGN.md §5).
   REGION: {{ .Values.region | default "EU" | quote }}
+  {{- if .Values.regionalRecovery.enabled }}
+  {{- if not .Values.global.serviceTLS.enabled }}{{ fail "global.serviceTLS.enabled is required when regionalRecovery is enabled" }}{{- end }}
+  REGIONAL_RECOVERY_ENABLED: "true"
+  # Fixed in-cluster target: URL hostname supplies the certificate SNI and
+  # the service certificate's DNS SAN; TLS verification uses its private CA.
+  REGIONAL_RECOVERY_MGMT_URL: {{ printf "https://%s-mgmt.%s.svc.cluster.local:80" (include "harbor.fullname" .) .Release.Namespace | quote }}
+  BUSINESS_CLIENT_ID: {{ required "regionalRecovery.businessClientID is required when regionalRecovery is enabled" .Values.regionalRecovery.businessClientID | quote }}
+  {{- end }}
   # Exact trusted alias used by harbor-mgmt's authenticated key-rotation proxy.
   INTERNAL_SERVICE_HOST: {{ printf "%s-hot.%s.svc.cluster.local" (include "harbor.fullname" .) .Release.Namespace | quote }}
   KMS_KEY_MAP: {{ required "kmsKeyMap is required in production" .Values.kmsKeyMap | quote }}
