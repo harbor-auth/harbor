@@ -121,20 +121,6 @@ func (h *SigninHandler) ServeRecovery(w http.ResponseWriter, _ *http.Request) {
 	}
 }
 
-// ServeRecoveryCancellation renders the signed-out confirmation page for an
-// email alert link. GET never consumes the token; the page performs the
-// explicit same-origin POST only after the user presses the confirmation
-// button.
-func (h *SigninHandler) ServeRecoveryCancellation(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	if err := h.tmpl.ExecuteTemplate(w, "recovery_cancel.html", struct{ Token string }{Token: r.URL.Query().Get("token")}); err != nil {
-		h.logger.Error("bff: render recovery cancellation page failed", "error", err)
-		http.Error(w, "page unavailable", http.StatusInternalServerError)
-	}
-}
-
 // /authorize has already created the RP transaction and bound it to a browser
 // nonce. Replacing it with a personal session discards the RP callback/PKCE
 // state. Resume only after proving this browser owns that live transaction.

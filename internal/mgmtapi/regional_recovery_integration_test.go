@@ -226,7 +226,7 @@ func TestRecoveryBrowserBoundEndToEndIntegration(t *testing.T) {
 	management := newTestServer(nil).WithRecoveryProtocol(protocol).WithRecoveryProxyToken(proxyToken)
 	managementMux := http.NewServeMux()
 	management.Routes(managementMux)
-	managementMux.HandleFunc("GET /recovery/cancel-confirmation", management.GetRecoveryCancelConfirmation)
+	managementMux.Handle("/recovery/", NewRecoveryOperationsHandler(protocol, "EU", nil, proxyToken))
 	managementServer := httptest.NewServer(managementMux)
 	defer managementServer.Close()
 	target, err := url.Parse(managementServer.URL)

@@ -66,11 +66,11 @@ type recoveryCancelRequest struct {
 // NewRecoveryOperationsHandler exposes the browser recovery contract for the
 // hot OIDC server. It uses the same handlers and protocol instance as
 // harbor-mgmt so requests stay bound to the configured home region.
-func NewRecoveryOperationsHandler(protocol RecoveryProtocol, region string, logger *slog.Logger) http.Handler {
+func NewRecoveryOperationsHandler(protocol RecoveryProtocol, region string, logger *slog.Logger, proxyToken string) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	s := &Server{recoveryProtocol: protocol, signupRegion: region, logger: logger}
+	s := &Server{recoveryProtocol: protocol, signupRegion: region, logger: logger, recoveryProxyToken: proxyToken}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /recovery/start", s.PostRecoveryStart)
 	mux.HandleFunc("GET /recovery/status", s.GetRecoveryStatus)

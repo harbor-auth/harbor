@@ -24,3 +24,10 @@ PR #177.
 - Do not allow browser input to set the shared proxy credential.
 - Do not activate until Core image PR #177 and operator-controlled coordinated
   Core/Cloud rollout prerequisites are satisfied.
+
+## Task 8: Register protected recovery operations
+
+- Add the configured regional proxy token to the public recovery operations handler.
+- Mount public recovery operations only when regional recovery is enabled; retain retired legacy endpoints and authenticated recovery settings.
+- Remove the BFF cancellation preview route and test the protected GET/POST cancellation flow through the registered handler.
+- Run focused Go tests, commit, rebase from origin, and push.

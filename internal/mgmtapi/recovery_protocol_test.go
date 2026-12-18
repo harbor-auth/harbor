@@ -78,9 +78,7 @@ func TestPostRecoveryStartSetsHashedBrowserBinding(t *testing.T) {
 }
 
 func TestRecoveryRoutesRequireRegionalProxyCredentialWhenConfigured(t *testing.T) {
-	server := newTestServer(nil).WithRecoveryProtocol(&protocolFake{}).WithRecoveryProxyToken("shared-regional-secret")
-	mux := http.NewServeMux()
-	server.Routes(mux)
+	mux := NewRecoveryOperationsHandler(&protocolFake{}, "EU", nil, "shared-regional-secret")
 	for _, route := range []struct{ method, path string }{
 		{http.MethodPost, "/recovery/start"}, {http.MethodGet, "/recovery/status"},
 		{http.MethodPost, "/recovery/proof"}, {http.MethodPost, "/recovery/replacement/begin"},
@@ -103,6 +101,65 @@ func TestRecoveryRoutesRequireRegionalProxyCredentialWhenConfigured(t *testing.T
 		if rec.Code == http.StatusForbidden {
 			t.Errorf("%s %s rejected configured regional proxy", route.method, route.path)
 		}
+	}
+}
+
+func TestManagementRoutesDoNotRegisterRegionalRecoveryOperations(t *testing.T) {
+	server := newTestServer(nil).WithRecoveryProtocol(&protocolFake{}).WithRecoveryProxyToken("shared-regional-secret")
+	mux := http.NewServeMux()
+	server.Routes(mux)
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, "/recovery/start"},
+		{http.MethodGet, "/recovery/cancel-confirmation?token=opaque"},
+		{http.MethodPost, "/recovery/cancel-confirmation"},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(route.method, route.path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s status=%d, want 404 when regional handler is not mounted", route.method, route.path, rec.Code)
+		}
+	}
+}
+
+func TestRecoveryCancellationRoutesRequireRegionalProxyCredential(t *testing.T) {
+	flow := &protocolFake{}
+	handler := NewRecoveryOperationsHandler(flow, "EU", nil, "shared-regional-secret")
+	for _, route := range []struct {
+		method string
+		target string
+		body   string
+		want   int
+	}{
+		{http.MethodGet, "/recovery/cancel-confirmation?token=opaque", "", http.StatusOK},
+		{http.MethodPost, "/recovery/cancel-confirmation", `{"confirmation_token":"opaque"}`, http.StatusAccepted},
+	} {
+		for _, credential := range []struct {
+			name  string
+			value string
+			want  int
+		}{
+			{"missing", "", http.StatusForbidden},
+			{"spoofed", "client-controlled-value", http.StatusForbidden},
+			{"valid", "shared-regional-secret", route.want},
+		} {
+			req := httptest.NewRequest(route.method, route.target, strings.NewReader(route.body))
+			req.Host = "harbor.example"
+			if route.method == http.MethodPost {
+				req.Header.Set("Origin", "https://harbor.example")
+				req.Header.Set("Content-Type", "application/json")
+			}
+			if credential.value != "" {
+				req.Header.Set("X-Harbor-Recovery-Proxy", credential.value)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != credential.want {
+				t.Errorf("%s %s with %s credential status=%d, want %d: %s", route.method, route.target, credential.name, rec.Code, credential.want, rec.Body.String())
+			}
+		}
+	}
+	if flow.cancelConfirm != 1 {
+		t.Fatalf("valid POST confirmation reached protocol %d times, want 1", flow.cancelConfirm)
 	}
 }
 
