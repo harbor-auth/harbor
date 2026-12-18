@@ -1,0 +1,13 @@
+# Explicit, operator-controlled production recovery activation values.
+#
+# This file is intentionally NOT listed in deploy/argocd/application.yaml and
+# is not part of the automatic production sync. Apply it only after completing
+# the gates in deploy/helm/README.md and obtaining the operator's rollout
+# approval. It contains no credentials; the existing out-of-band
+# harbor-mgmt-secrets-v2 / harbor-hot-secrets-v2 Secrets provide the shared
+# MGMT_HOT_PROXY_TOKEN.
+region: EU
+regionalRecovery:
+  enabled: true
+  businessClientID: harbor-cloud-portal
+  cancellationURL: https://auth.harborauth.com/recovery/cancel-confirmation

@@ -128,6 +128,9 @@ spec:
               readOnly: true
             {{- end }}
             {{- if .Values.global.serviceTLS.enabled }}
+            # The existing private service certificate Secret contains ca.crt
+            # as well as Hot's serving cert; recovery proxy uses that CA with
+            # verification enabled and the fixed Management DNS SNI.
             - name: service-tls
               mountPath: /var/run/secrets/harbor-service-tls
               readOnly: true
@@ -160,6 +163,13 @@ spec:
         - name: service-tls
           secret:
             secretName: {{ include "harbor.fullname" . }}-hot-tls
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+              - key: ca.crt
+                path: ca.crt
         {{- end }}
         - name: tmp
           emptyDir: {}

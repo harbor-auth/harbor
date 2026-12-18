@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -297,7 +298,8 @@ func buildHotGraph(ctx context.Context, issuer string, pool *pgxpool.Pool, redis
 		if err := validateProductionURL("REGIONAL_RECOVERY_MGMT_URL", recoveryURL); err != nil {
 			return oidcapi.Config{}, hotGraph{}, err
 		}
-		recoveryHandler, err = oidcapi.NewRegionalRecoveryProxy(recoveryURL, proxyToken)
+		serviceTLSDir := envString("HARBOR_SERVICE_TLS_DIR", "/var/run/secrets/harbor-service-tls")
+		recoveryHandler, err = oidcapi.NewRegionalRecoveryProxy(recoveryURL, proxyToken, filepath.Join(serviceTLSDir, "ca.crt"))
 		if err != nil {
 			return oidcapi.Config{}, hotGraph{}, err
 		}

@@ -133,23 +133,36 @@ func TestSigninHandler_ServeRecovery_RendersSignedOutJourney(t *testing.T) {
 }
 
 func TestSigninHandler_RecoveryCancellationPreviewDoesNotMutate(t *testing.T) {
-	handler, err := NewSigninHandler(NewInMemoryBFFSessionStore(), testSigninTemplates(t), 5*time.Minute, nil, nil)
+	store := NewInMemoryBFFSessionStore()
+	store.sessions["unchanged"] = BFFSessionRecord{RequestID: "unchanged", UserID: "user"}
+	handler, err := NewSigninHandler(store, testSigninTemplates(t), 5*time.Minute, nil, nil)
 	if err != nil {
 		t.Fatalf("NewSigninHandler: %v", err)
 	}
-	store := NewInMemoryBFFSessionStore()
-	store.sessions["unchanged"] = BFFSessionRecord{RequestID: "unchanged", UserID: "user"}
-	handler.sessions = store
-	rec := httptest.NewRecorder()
-	handler.ServeRecoveryCancellation(rec, httptest.NewRequest(http.MethodGet, "/recovery/cancel-confirmation?token=%3Cscript%3E", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Opening this page has not changed") {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+
+	// BFF owns only the recovery landing page. Cancellation preview and
+	// confirmation belong to the authenticated recovery operations handler.
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /recovery", handler.ServeRecovery)
+
+	page := httptest.NewRecorder()
+	mux.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/recovery", nil))
+	if page.Code != http.StatusOK {
+		t.Fatalf("GET /recovery status=%d body=%s", page.Code, page.Body.String())
 	}
-	if strings.Contains(rec.Body.String(), "var token=\"<script>") {
-		t.Fatal("cancellation token was not safely escaped in the page")
+	if strings.Contains(page.Body.String(), "/recovery/cancel-confirmation") {
+		t.Fatal("BFF recovery page must not own the cancellation preview or confirmation route")
+	}
+
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(method, "/recovery/cancel-confirmation?token=opaque", nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("BFF %s cancellation route status=%d, want 404", method, rec.Code)
+		}
 	}
 	if _, ok := store.sessions["unchanged"]; !ok {
-		t.Fatal("GET cancellation preview changed a BFF session")
+		t.Fatal("BFF cancellation preview changed a BFF session")
 	}
 }
 

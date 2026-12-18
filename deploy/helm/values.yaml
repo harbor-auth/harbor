@@ -73,6 +73,13 @@ global:
 # ---------------------------------------------------------------------------
 region: EU
 
+# Regional account recovery is coordinated with Harbor Cloud and remains
+# unavailable unless explicitly enabled for a verified production rollout.
+regionalRecovery:
+  enabled: false
+  cancellationURL: ""
+  businessClientID: ""
+
 # ---------------------------------------------------------------------------
 # harbor-hot: the stateless, internet-facing OIDC hot path
 # (/authorize, /token, /jwks, discovery). Owns no mutable PII state, so it
@@ -127,7 +134,8 @@ hot:
     # ADMIN_API_TOKEN / MGMT_HOT_PROXY_TOKEN keys). When this is set, the
     # external Secret must supply the same user-DEK KEK as the management
     # Secret, and the same MGMT_HOT_PROXY_TOKEN as harbor-mgmt's Secret
-    # (mgmt.cloudIntegration.hotProxyToken).
+    # (mgmt.cloudIntegration.hotProxyToken). The token must be non-empty when
+    # Cloud integration or regional recovery is enabled.
     existingSecret: ""
     # Name of the Secret managed by External Secrets Operator that exposes
     # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for KMS access. Set to ""

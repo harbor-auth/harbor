@@ -24,7 +24,7 @@ func TestRawSecurityContract(t *testing.T) {
 	objects := loadFiles(t, filepath.Join("..", "k8s", "*.yaml"))
 	assertWorkloadContract(t, "raw", objects)
 	assertRuntimeConfigurationContract(t, objects, true)
-	assertPublicLoginRoute(t, objects)
+	assertPublicLoginRoute(t, objects, false)
 }
 
 func TestHelmSecurityContract(t *testing.T) {
@@ -59,9 +59,184 @@ func TestHelmSecurityContract(t *testing.T) {
 	// but the rendered Secret must expose every exact runtime key.
 	assertRuntimeConfigurationContract(t, objects, false)
 	assertEnvNameParity(t, loadFiles(t, filepath.Join("..", "k8s", "*.yaml")), objects)
-	assertPublicLoginRoute(t, objects)
+	assertPublicLoginRoute(t, objects, true)
 	assertServiceAccountsExist(t, objects)
 	assertConfigMapData(t, objects)
+	assertRegionalRecoveryHelmContract(t, objects, false)
+}
+
+func TestRegionalRecoveryHelmSourceContract(t *testing.T) {
+	assertRegionalRecoveryHelmSourceContract(t)
+}
+
+func assertRegionalRecoveryHelmSourceContract(t *testing.T) {
+	t.Helper()
+	values, err := os.ReadFile(filepath.Join("..", "helm", "values.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?m)^regionalRecovery:\s*\n\s+enabled:\s*false\s*$`).Match(values) {
+		t.Fatal("regionalRecovery must be disabled by default")
+	}
+	fragments := map[string][]string{
+		"configmap-hot.yaml": {
+			`REGIONAL_RECOVERY_ENABLED: "true"`,
+			`REGIONAL_RECOVERY_MGMT_URL: {{ printf "https://%s-mgmt.%s.svc.cluster.local:80"`,
+			`BUSINESS_CLIENT_ID: {{ required`,
+		},
+		"configmap-mgmt.yaml": {
+			`REGIONAL_RECOVERY_ENABLED: "true"`,
+			`REGIONAL_RECOVERY_CANCEL_URL: {{ required`,
+		},
+		"deployment-hot.yaml": {
+			`secretName: {{ include "harbor.fullname" . }}-hot-tls`,
+			`- key: ca.crt`,
+		},
+		"secret-hot.yaml":        {`or .Values.mgmt.cloudIntegration.enabled .Values.regionalRecovery.enabled`, `MGMT_HOT_PROXY_TOKEN: {{ required`},
+		"secret-mgmt.yaml":       {`or .Values.mgmt.cloudIntegration.enabled .Values.regionalRecovery.enabled`, `MGMT_HOT_PROXY_TOKEN: {{ required`},
+		"networkpolicy-hot.yaml": {`if .Values.regionalRecovery.enabled`, `matchLabels:`, `port: {{ .Values.mgmt.port }}`},
+	}
+	for template, required := range fragments {
+		data, readErr := os.ReadFile(filepath.Join("..", "helm", "templates", template))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		for _, fragment := range required {
+			if !bytes.Contains(data, []byte(fragment)) {
+				t.Errorf("%s is missing recovery contract %q", template, fragment)
+			}
+		}
+	}
+	for _, template := range []string{"configmap-hot.yaml", "configmap-mgmt.yaml"} {
+		data, readErr := os.ReadFile(filepath.Join("..", "helm", "templates", template))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if bytes.Contains(data, []byte("MGMT_HOT_PROXY_TOKEN")) {
+			t.Errorf("%s must not expose the proxy token in a ConfigMap", template)
+		}
+	}
+}
+
+func TestRegionalRecoveryHelmEnabledRender(t *testing.T) {
+	path := os.Getenv("HELM_RECOVERY_RENDERED")
+	if path == "" {
+		assertRegionalRecoveryHelmSourceContract(t)
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRegionalRecoveryHelmContract(t, decode(t, data), true)
+	objects := decode(t, data)
+	deployment := find(t, objects, "Deployment", "harbor-hot")
+	container := named(t, pathSlice(t, pathMap(t, deployment, "spec", "template", "spec"), "containers"), "harbor-hot")
+	volumeMounts := pathSlice(t, container, "volumeMounts")
+	var foundCA bool
+	for _, raw := range volumeMounts {
+		mount, ok := asObject(raw)
+		if ok && mount["mountPath"] == "/var/run/secrets/harbor-service-tls" && mount["readOnly"] == true {
+			foundCA = true
+		}
+	}
+	if !foundCA {
+		t.Error("enabled recovery Hot deployment does not mount the private service CA read-only")
+	}
+	spec := pathMap(t, deployment, "spec", "template", "spec")
+	for _, raw := range pathSlice(t, spec, "volumes") {
+		volume, ok := asObject(raw)
+		if !ok || fmt.Sprint(volume["name"]) != "service-tls" {
+			continue
+		}
+		secret, ok := asObject(volume["secret"])
+		if !ok || secret["secretName"] != "harbor-hot-tls" {
+			t.Error("Hot service CA volume does not use the existing private service certificate Secret")
+			continue
+		}
+		for _, rawItem := range pathSlice(t, secret, "items") {
+			item, ok := asObject(rawItem)
+			if ok && item["key"] == "ca.crt" && item["path"] == "ca.crt" {
+				return
+			}
+		}
+	}
+	t.Error("enabled recovery does not mount ca.crt from the existing Hot service TLS Secret")
+}
+
+func assertRegionalRecoveryHelmContract(t *testing.T, objects []object, enabled bool) {
+	t.Helper()
+	hotConfig := pathMap(t, find(t, objects, "ConfigMap", "harbor-hot-config"), "data")
+	mgmtConfig := pathMap(t, find(t, objects, "ConfigMap", "harbor-mgmt-config"), "data")
+	hotSecret := pathMap(t, find(t, objects, "Secret", "harbor-hot-secrets"), "stringData")
+	mgmtSecret := pathMap(t, find(t, objects, "Secret", "harbor-mgmt-secrets"), "stringData")
+	policy := find(t, objects, "NetworkPolicy", "harbor-hot")
+	ports := networkPorts(t, policy)
+	if !enabled {
+		for _, key := range []string{"REGIONAL_RECOVERY_ENABLED", "REGIONAL_RECOVERY_MGMT_URL", "BUSINESS_CLIENT_ID"} {
+			if _, ok := hotConfig[key]; ok {
+				t.Errorf("default Hot config unexpectedly contains %s", key)
+			}
+		}
+		for _, key := range []string{"REGIONAL_RECOVERY_ENABLED", "REGIONAL_RECOVERY_CANCEL_URL"} {
+			if _, ok := mgmtConfig[key]; ok {
+				t.Errorf("default Management config unexpectedly contains %s", key)
+			}
+		}
+		if hotSecret["MGMT_HOT_PROXY_TOKEN"] != mgmtSecret["MGMT_HOT_PROXY_TOKEN"] {
+			t.Error("Hot and Management proxy-token Secret values differ")
+		}
+		if ports[8081] {
+			t.Error("default Hot egress unexpectedly permits Management")
+		}
+		return
+	}
+	if hotConfig["REGIONAL_RECOVERY_ENABLED"] != "true" || mgmtConfig["REGIONAL_RECOVERY_ENABLED"] != "true" {
+		t.Error("enabled recovery flag is missing from Hot or Management config")
+	}
+	if hotConfig["REGIONAL_RECOVERY_MGMT_URL"] != "https://harbor-mgmt.default.svc.cluster.local:80" {
+		t.Errorf("recovery target is not the fixed Management service URL: %v", hotConfig["REGIONAL_RECOVERY_MGMT_URL"])
+	}
+	if hotConfig["BUSINESS_CLIENT_ID"] == "" || mgmtConfig["REGIONAL_RECOVERY_CANCEL_URL"] == "" {
+		t.Error("enabled recovery is missing Cloud client or cancellation configuration")
+	}
+	if hotSecret["MGMT_HOT_PROXY_TOKEN"] == "" || hotSecret["MGMT_HOT_PROXY_TOKEN"] != mgmtSecret["MGMT_HOT_PROXY_TOKEN"] {
+		t.Error("enabled recovery must project the same required proxy token into both Secrets")
+	}
+	if !policyAllowsEgressToMgmtPort(t, policy, 8081) {
+		t.Error("enabled recovery does not allow Hot egress to the Management pod on its service port")
+	}
+}
+
+func policyAllowsEgressToMgmtPort(t *testing.T, policy object, port int) bool {
+	t.Helper()
+	for _, rawRule := range pathSlice(t, pathMap(t, policy, "spec"), "egress") {
+		rule, ok := asObject(rawRule)
+		if !ok {
+			continue
+		}
+		for _, rawDestination := range pathSlice(t, rule, "to") {
+			destination, ok := asObject(rawDestination)
+			if !ok {
+				continue
+			}
+			selector, ok := asObject(destination["podSelector"])
+			if !ok {
+				continue
+			}
+			labels, ok := asObject(selector["matchLabels"])
+			if !ok || labels["app.kubernetes.io/name"] != "harbor-mgmt" {
+				continue
+			}
+			for _, rawPort := range pathSlice(t, rule, "ports") {
+				portObject, ok := asObject(rawPort)
+				if ok && fmt.Sprint(portObject["port"]) == fmt.Sprint(port) && portObject["protocol"] == "TCP" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func TestProductionPostQuantumConfiguration(t *testing.T) {
@@ -159,7 +334,7 @@ func assertServiceAccountsExist(t *testing.T, objects []object) {
 	}
 }
 
-func assertPublicLoginRoute(t *testing.T, objects []object) {
+func assertPublicLoginRoute(t *testing.T, objects []object, regionalRecovery bool) {
 	t.Helper()
 	ingress := find(t, objects, "Ingress", "harbor-hot")
 	snippet := pathString(t, ingress, "metadata", "annotations", "nginx.ingress.kubernetes.io/server-snippet")
@@ -191,17 +366,90 @@ func assertPublicLoginRoute(t *testing.T, objects []object) {
 		"/compliance":      "harbor-mgmt",
 		"/byo-domains":     "harbor-mgmt",
 	}
+	if regionalRecovery {
+		for path, service := range map[string]string{
+			"/recovery/codes": "harbor-mgmt", "/recovery/acknowledge": "harbor-mgmt",
+			"/recovery/factors": "harbor-mgmt", "/recovery/begin": "harbor-mgmt",
+			"/recovery/complete": "harbor-mgmt", "/recovery/start": "harbor-hot",
+			"/recovery/status": "harbor-hot", "/recovery/cancel-confirmation": "harbor-hot",
+			"/recovery/proof": "harbor-hot", "/recovery/replacement/begin": "harbor-hot",
+			"/recovery/replacement/finish": "harbor-hot", "/business/recovery/eligibility": "harbor-hot",
+			"/security/recovery": "harbor-mgmt",
+		} {
+			want[path] = service
+		}
+	}
 	for _, item := range paths {
 		path, ok := asObject(item)
 		if !ok {
 			t.Fatal("public ingress path is not a map")
 		}
 		name := pathString(t, path, "backend", "service", "name")
+		if regionalRecovery && (path["path"] == "/recovery" || strings.HasPrefix(fmt.Sprint(path["path"]), "/recovery/") || path["path"] == "/business/recovery/eligibility") {
+			if path["pathType"] != "Exact" {
+				t.Errorf("regional or legacy recovery route %q pathType = %v, want Exact", path["path"], path["pathType"])
+			}
+		}
+		if regionalRecovery && path["path"] == "/security/recovery" && path["pathType"] != "Prefix" {
+			t.Errorf("security settings route pathType = %v, want Prefix", path["pathType"])
+		}
 		delete(want, matchingRoute(fmt.Sprint(path["path"]), name, want))
 	}
 	if len(want) != 0 {
 		t.Fatalf("public ingress routes missing or incorrect: %v", want)
 	}
+	// Ingress routing is method agnostic. Assert every public legacy and
+	// regional method/path contract, including both cancellation operations.
+	if regionalRecovery {
+		contracts := []struct{ method, path, service string }{
+			{"GET", "/recovery", "harbor-mgmt"},
+			{"POST", "/recovery/codes", "harbor-mgmt"},
+			{"POST", "/recovery/acknowledge", "harbor-mgmt"},
+			{"GET", "/recovery/factors", "harbor-mgmt"},
+			{"POST", "/recovery/begin", "harbor-mgmt"},
+			{"POST", "/recovery/complete", "harbor-mgmt"},
+			{"POST", "/recovery/start", "harbor-hot"},
+			{"GET", "/recovery/status", "harbor-hot"},
+			{"GET", "/recovery/cancel-confirmation", "harbor-hot"},
+			{"POST", "/recovery/cancel-confirmation", "harbor-hot"},
+			{"POST", "/recovery/proof", "harbor-hot"},
+			{"POST", "/recovery/replacement/begin", "harbor-hot"},
+			{"POST", "/recovery/replacement/finish", "harbor-hot"},
+			{"POST", "/business/recovery/eligibility", "harbor-hot"},
+			{"GET", "/security/recovery", "harbor-mgmt"},
+			{"GET", "/security/recovery/state", "harbor-mgmt"},
+			{"POST", "/security/recovery/contact", "harbor-mgmt"},
+			{"POST", "/security/recovery/contact/verify", "harbor-mgmt"},
+			{"POST", "/security/recovery/owner/assertion/begin", "harbor-mgmt"},
+			{"POST", "/security/recovery/owner/assertion/finish", "harbor-mgmt"},
+		}
+		for _, contract := range contracts {
+			if actual := ingressServiceForRequest(t, paths, contract.path); actual != contract.service {
+				t.Errorf("%s %s routes to %s, want %s", contract.method, contract.path, actual, contract.service)
+			}
+		}
+	}
+}
+
+func ingressServiceForRequest(t *testing.T, paths []any, requestPath string) string {
+	t.Helper()
+	bestLength := -1
+	service := ""
+	for _, item := range paths {
+		path, ok := asObject(item)
+		if !ok {
+			continue
+		}
+		routePath := fmt.Sprint(path["path"])
+		pathType := fmt.Sprint(path["pathType"])
+		matches := pathType == "Exact" && requestPath == routePath
+		matches = matches || (pathType == "Prefix" && (routePath == "/" || requestPath == routePath || strings.HasPrefix(requestPath, strings.TrimSuffix(routePath, "/")+"/")))
+		if matches && len(routePath) > bestLength {
+			bestLength = len(routePath)
+			service = pathString(t, path, "backend", "service", "name")
+		}
+	}
+	return service
 }
 
 func matchingRoute(path, service string, want map[string]string) string {

@@ -312,7 +312,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	// points into the exact same enrollment-only BFF session type.
 	mgmtServer.WithEmailSignup(emailSignup).WithSignupRegion(string(reg))
 	if regionalRecovery != nil {
-		mgmtServer.WithRecoveryProtocol(regionalRecovery).WithRecoveryProxyToken(regionalRecoveryProxyToken).WithOwnerRecovery(regionalRecovery)
+		mgmtServer.WithOwnerRecovery(regionalRecovery)
 	}
 	enrollmentSessionIssuer := &recoverySessionIssuer{bffSessions: bffStore, enrollmentSessions: enrollmentSessions}
 	// Shared by both PostRecoveryAcknowledge and the post-registration handoff
@@ -361,6 +361,9 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	webauthnLoginFinishAbuseProtection := newMgmtLimiter(redisClient, "webauthn_login_finish", 30, time.Minute, logger)
 
 	mux := httpserver.NewHealthMux()
+	if regionalRecovery != nil {
+		mux.Handle("/recovery/", mgmtapi.NewRecoveryOperationsHandler(regionalRecovery, string(reg), logger, regionalRecoveryProxyToken))
+	}
 	webauthnHandler, err := webauthn.NewHandler(webauthnService, enrollmentSessions)
 	if err != nil {
 		return fmt.Errorf("configure WebAuthn handler: %w", err)
@@ -448,7 +451,6 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	}
 	mux.HandleFunc("GET /signin", signinHandler.ServeSignin)
 	mux.HandleFunc("GET /recovery", signinHandler.ServeRecovery)
-	mux.HandleFunc("GET /recovery/cancel-confirmation", signinHandler.ServeRecoveryCancellation)
 	handler := bff.Middleware(bffStore)(requireSensitiveManagementStepUp(bff.NewStepUpGate(bffStore, bff.DefaultStepUpTTL), mux))
 	// REGION itself was already parsed into `reg` near the top of run(), for
 	// the cloudIntegrationEnabled block above — this just finishes binding it
