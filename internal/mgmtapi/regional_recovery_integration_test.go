@@ -600,7 +600,10 @@ func TestBusinessRecoveryMixedProofsAndDelayedEmailPairIntegration(t *testing.T)
 			t.Fatal(e)
 		}
 		if withTOTP {
-			if _, e = pool.Exec(ctx, `INSERT INTO mfa_factors(id,user_id,region,type,secret) VALUES($1,$2,'EU','totp',decode('01','hex'))`, factorID, userID); e != nil {
+			if _, e = pool.Exec(ctx, `INSERT INTO mfa_factors(id,user_id,region,type,secret,used) VALUES($1,$2,'EU','totp',decode('01','hex'),true)`, factorID, userID); e != nil {
+				t.Fatal(e)
+			}
+			if _, e = pool.Exec(ctx, `UPDATE account_security_state SET recovery_authenticator_enabled=true WHERE user_id=$1 AND region='EU'`, userID); e != nil {
 				t.Fatal(e)
 			}
 		}
@@ -628,7 +631,10 @@ func TestBusinessRecoveryMixedProofsAndDelayedEmailPairIntegration(t *testing.T)
 		if _, e = pool.Exec(ctx, `INSERT INTO recovery_contacts(id,user_id,region,address_hash,address_encrypted,verified_at,role) VALUES($1,$2,'EU',$3,$4,now(),'primary')`, uuid.New(), userID, lookup.Sum(nil), address); e != nil {
 			t.Fatal(e)
 		}
-		if _, e = pool.Exec(ctx, `INSERT INTO mfa_factors(id,user_id,region,type,secret) VALUES($1,$2,'EU','totp',decode('01','hex'))`, factorID, userID); e != nil {
+		if _, e = pool.Exec(ctx, `INSERT INTO mfa_factors(id,user_id,region,type,secret,used) VALUES($1,$2,'EU','totp',decode('01','hex'),true)`, factorID, userID); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = pool.Exec(ctx, `UPDATE account_security_state SET recovery_authenticator_enabled=true WHERE user_id=$1 AND region='EU'`, userID); e != nil {
 			t.Fatal(e)
 		}
 		return userID, factorID

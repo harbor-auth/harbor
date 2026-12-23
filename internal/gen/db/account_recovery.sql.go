@@ -320,7 +320,7 @@ FROM users u JOIN account_security_state s ON s.user_id=u.id AND s.region=u.regi
 WHERE u.id=$6 AND u.region=$7 AND u.status='active'
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=u.id AND c.region=u.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
 ON CONFLICT(user_id,region) DO UPDATE SET id=EXCLUDED.id,address_hash=EXCLUDED.address_hash,address_encrypted=EXCLUDED.address_encrypted,
- code_verifier=EXCLUDED.code_verifier,expires_at=EXCLUDED.expires_at,attempts=0,created_at=now()
+ code_verifier=EXCLUDED.code_verifier,expires_at=EXCLUDED.expires_at,verified_at=NULL,attempts=0,created_at=now()
 RETURNING id, user_id, region, address_hash, address_encrypted, code_verifier, expires_at, verified_at, attempts, created_at
 `
 
@@ -525,9 +525,11 @@ WHERE s.user_id=$1 AND s.region=$2 AND u.id=s.user_id AND u.region=s.region
  AND s.recovery_policy<>'business_two_email'
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.verified_at IS NOT NULL)
- AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.address_hash=i.change_hash)
- AND EXISTS (SELECT 1 FROM business_recovery_decision_heads h JOIN business_recovery_eligibility e ON e.token_id=h.token_id AND e.user_id=h.user_id AND e.region=h.region AND e.client_id=h.client_id JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
-  WHERE h.user_id=s.user_id AND h.region=s.region AND h.client_id=b.client_id AND h.owner_eligible AND e.owner_eligible AND e.operation='record' AND e.decision_version=h.decision_version AND b.expires_at>now() AND b.session_version=s.session_version)
+ AND EXISTS (SELECT 1 FROM business_recovery_eligibility e JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND b.expires_at>now() AND b.session_version=s.session_version
+   AND e.expires_at>now() AND e.operation='record' AND e.owner_eligible
+   AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND h.owner_eligible AND h.decision_version=e.decision_version)))
 `
 
 type EnableBusinessTwoEmailRecoveryParams struct {
@@ -554,6 +556,15 @@ const enableRecoveryAuthenticator = `-- name: EnableRecoveryAuthenticator :execr
 UPDATE account_security_state s SET
  recovery_policy=CASE WHEN s.business_protected THEN s.recovery_policy ELSE 'protected' END,
  recovery_authenticator_enabled=true,
+ business_protected=s.business_protected OR EXISTS (
+  SELECT 1 FROM business_recovery_eligibility e JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND e.operation='record' AND NOT e.owner_eligible
+   AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version
+   AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND NOT h.owner_eligible AND h.decision_version=e.decision_version))
+   AND ((SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')>=2
+    OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL))
+ ),
  policy_version=s.policy_version+1,session_version=s.session_version+1,updated_at=now()
 FROM users u,recovery_settings_intents i
 WHERE s.user_id=$1 AND s.region=$2 AND u.id=s.user_id AND u.region=s.region
@@ -733,11 +744,12 @@ const getBusinessRecoveryReady = `-- name: GetBusinessRecoveryReady :one
 SELECT EXISTS (
  SELECT 1 FROM business_recovery_eligibility e
  JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
- JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id AND h.token_id=e.token_id AND h.decision_version=e.decision_version AND h.owner_eligible
+ LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
  JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
  JOIN users u ON u.id=s.user_id AND u.region=s.region AND u.status='active'
  WHERE e.token_id=$1 AND e.client_id=$2 AND e.region=$3
-  AND e.owner_eligible AND e.operation='record' AND e.decision_version IS NOT NULL AND e.expires_at>now() AND b.expires_at>now()
+  AND e.operation='record' AND e.expires_at>now() AND b.expires_at>now()
+  AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND h.decision_version=e.decision_version AND h.owner_eligible=e.owner_eligible))
   AND b.session_version=s.session_version AND s.business_protected
   AND (
    (s.recovery_policy='business_two_email' AND EXISTS (SELECT 1 FROM recovery_contacts p WHERE p.user_id=s.user_id AND p.region=s.region AND p.role='primary' AND p.active AND p.verified_at IS NOT NULL) AND EXISTS (SELECT 1 FROM recovery_contacts b WHERE b.user_id=s.user_id AND b.region=s.region AND b.role='backup' AND b.active AND b.verified_at IS NOT NULL))
@@ -976,6 +988,32 @@ func (q *Queries) InsertRecoverySettingsMail(ctx context.Context, arg InsertReco
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const isExpiredBusinessRecoveryApproval = `-- name: IsExpiredBusinessRecoveryApproval :one
+SELECT EXISTS (
+ SELECT 1 FROM business_recovery_eligibility e
+ JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+ LEFT JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
+ WHERE e.token_id=$1 AND e.client_id=$2 AND e.region=$3
+  AND e.operation='record' AND e.owner_eligible
+  AND (e.expires_at<=now() OR b.expires_at<=now() OR s.user_id IS NULL OR b.session_version<>s.session_version)
+)
+`
+
+type IsExpiredBusinessRecoveryApprovalParams struct {
+	TokenID  string `json:"token_id"`
+	ClientID string `json:"client_id"`
+	Region   string `json:"region"`
+}
+
+// A stale approval may be acknowledged as terminal during deny-only cleanup.
+// Unknown tokens and live bindings deliberately return false.
+func (q *Queries) IsExpiredBusinessRecoveryApproval(ctx context.Context, arg IsExpiredBusinessRecoveryApprovalParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isExpiredBusinessRecoveryApproval, arg.TokenID, arg.ClientID, arg.Region)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const listActiveRecoveryContacts = `-- name: ListActiveRecoveryContacts :many
@@ -1400,12 +1438,12 @@ WITH binding AS MATERIALIZED (
  FOR UPDATE OF s
 ), decision AS (
  INSERT INTO business_recovery_eligibility(user_id,region,client_id,token_id,owner_eligible,expires_at,operation,decision_version)
- SELECT b.user_id,b.region,b.client_id,b.token_id,true,b.expires_at,'record',$4
+ SELECT b.user_id,b.region,b.client_id,b.token_id,$4,b.expires_at,'record',$5
  FROM binding b
- WHERE $5::text='record' AND $6::boolean
+ WHERE $6::text='record'
   AND NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
    WHERE h.user_id=b.user_id AND h.region=b.region AND h.client_id=b.client_id
-    AND h.decision_version>=$4)
+    AND h.decision_version>=$5)
  ON CONFLICT(region,token_id) DO NOTHING
  RETURNING user_id,region,client_id,token_id,owner_eligible,operation,decision_version
 ), known AS (
@@ -1414,19 +1452,19 @@ WITH binding AS MATERIALIZED (
  UNION ALL
  SELECT e.user_id,e.region,e.client_id,e.token_id,e.owner_eligible,e.operation,e.decision_version
  FROM business_recovery_eligibility e JOIN binding b USING(user_id,region,client_id,token_id)
- WHERE e.operation=$5 AND e.owner_eligible=$6
-  AND e.decision_version=$4
+ WHERE e.operation=$6 AND e.owner_eligible=$4
+  AND e.decision_version=$5
   AND NOT EXISTS (SELECT 1 FROM decision)
  UNION ALL
  -- Withdrawal is represented only by the ordered head. Reuse the token-bound
  -- immutable approval as authority, but never overwrite or replace that row.
- SELECT e.user_id,e.region,e.client_id,e.token_id,false,'invalidate',$4::bigint
+ SELECT e.user_id,e.region,e.client_id,e.token_id,false,'invalidate',$5::bigint
  FROM business_recovery_eligibility e JOIN binding b USING(user_id,region,client_id,token_id)
- WHERE $5::text='invalidate' AND NOT $6::boolean
+ WHERE $6::text='invalidate' AND NOT $4::boolean
   AND e.operation='record' AND e.owner_eligible AND e.decision_version IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
    WHERE h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
-    AND h.decision_version>$4)
+    AND h.decision_version>$5)
 ), accepted AS (
  INSERT INTO business_recovery_decision_heads(user_id,region,client_id,decision_version,token_id,owner_eligible)
  SELECT user_id,region,client_id,decision_version,token_id,owner_eligible FROM known
@@ -1446,9 +1484,9 @@ type RecordVersionedBusinessRecoveryDecisionParams struct {
 	TokenID         string `json:"token_id"`
 	ClientID        string `json:"client_id"`
 	Region          string `json:"region"`
+	OwnerEligible   bool   `json:"owner_eligible"`
 	DecisionVersion *int64 `json:"decision_version"`
 	Operation       string `json:"operation"`
-	OwnerEligible   bool   `json:"owner_eligible"`
 }
 
 func (q *Queries) RecordVersionedBusinessRecoveryDecision(ctx context.Context, arg RecordVersionedBusinessRecoveryDecisionParams) (*bool, error) {
@@ -1456,9 +1494,9 @@ func (q *Queries) RecordVersionedBusinessRecoveryDecision(ctx context.Context, a
 		arg.TokenID,
 		arg.ClientID,
 		arg.Region,
+		arg.OwnerEligible,
 		arg.DecisionVersion,
 		arg.Operation,
-		arg.OwnerEligible,
 	)
 	var accepted *bool
 	err := row.Scan(&accepted)

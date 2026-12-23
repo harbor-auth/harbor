@@ -16,6 +16,7 @@ import (
 type BusinessEligibilityRecorder interface {
 	RecordBusinessEligibility(ctx context.Context, tokenID, clientID, region string, ownerEligible bool) (bool, error)
 	RecordVersionedBusinessDecision(ctx context.Context, tokenID, clientID, region, operation string, ownerEligible bool, version int64) (bool, error)
+	BusinessApprovalExpired(ctx context.Context, tokenID, clientID, region string) (bool, error)
 }
 
 // PostBusinessRecoveryEligibility records owner eligibility only for an active
@@ -82,34 +83,78 @@ func (s *Server) PostBusinessRecoveryEligibility(w http.ResponseWriter, r *http.
 		return
 	}
 	resp := s.introspector.Introspect(r.Context(), oidc.IntrospectRequest{Token: token, ClientID: creds.ClientID})
-	if !resp.Active || resp.ClientID != creds.ClientID || resp.Jti == "" {
-		writeIntrospectInactive(w)
-		return
-	}
-	grant, found, err := s.grants.FindGrantByPPID(r.Context(), resp.Sub, creds.ClientID)
-	if err != nil {
-		writeIntrospectUnavailable(w)
-		return
-	}
-	if !found || grant.UserID == "" || grant.Region == "" {
+	tokenID, region := resp.Jti, ""
+	if resp.Active && resp.ClientID == creds.ClientID && tokenID != "" {
+		grant, found, grantErr := s.grants.FindGrantByPPID(r.Context(), resp.Sub, creds.ClientID)
+		if grantErr != nil {
+			writeIntrospectUnavailable(w)
+			return
+		}
+		if !found || grant.UserID == "" || grant.Region == "" {
+			writeIntrospectInactive(w)
+			return
+		}
+		region = grant.Region
+	} else if operation == "invalidate" && !legacyRequest {
+		verifiedTokenID, verifiedRegion, valid, current, verifyErr := s.introspector.BusinessEligibilityToken(r.Context(), token, creds.ClientID)
+		if verifyErr != nil {
+			writeIntrospectUnavailable(w)
+			return
+		}
+		if !valid {
+			writeIntrospectInactive(w)
+			return
+		}
+		tokenID, region = verifiedTokenID, verifiedRegion
+		if !current {
+			expired, statusErr := s.businessEligibility.BusinessApprovalExpired(r.Context(), tokenID, creds.ClientID, region)
+			if statusErr != nil {
+				writeIntrospectUnavailable(w)
+				return
+			}
+			if expired {
+				writeBusinessRecoveryGone(w)
+				return
+			}
+			writeIntrospectInactive(w)
+			return
+		}
+	} else {
 		writeIntrospectInactive(w)
 		return
 	}
 	var bound bool
 	if legacyRequest {
-		bound, err = s.businessEligibility.RecordBusinessEligibility(r.Context(), resp.Jti, creds.ClientID, grant.Region, eligible)
+		bound, err = s.businessEligibility.RecordBusinessEligibility(r.Context(), tokenID, creds.ClientID, region, eligible)
 	} else {
-		bound, err = s.businessEligibility.RecordVersionedBusinessDecision(r.Context(), resp.Jti, creds.ClientID, grant.Region, operation, eligible, version)
+		bound, err = s.businessEligibility.RecordVersionedBusinessDecision(r.Context(), tokenID, creds.ClientID, region, operation, eligible, version)
 	}
 	if err != nil {
 		writeIntrospectUnavailable(w)
 		return
 	}
 	if !bound {
+		if operation == "invalidate" && !legacyRequest {
+			expired, statusErr := s.businessEligibility.BusinessApprovalExpired(r.Context(), tokenID, creds.ClientID, region)
+			if statusErr != nil {
+				writeIntrospectUnavailable(w)
+				return
+			}
+			if expired {
+				writeBusinessRecoveryGone(w)
+				return
+			}
+		}
 		writeIntrospectInactive(w)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeBusinessRecoveryGone(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusGone)
+	_ = json.NewEncoder(w).Encode(openapi.OAuthError{Error: "invalid_token", ErrorDescription: "the bound owner approval is already inactive"})
 }
 
 func writeIntrospectInactive(w http.ResponseWriter) {

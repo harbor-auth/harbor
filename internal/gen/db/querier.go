@@ -410,6 +410,9 @@ type Querier interface {
 	// JTI), update reason/expires_at to latest values. This is idempotent so
 	// retries and duplicate pub/sub messages are safe.
 	InsertRevokedJTI(ctx context.Context, arg InsertRevokedJTIParams) (RevokedJti, error)
+	// A stale approval may be acknowledged as terminal during deny-only cleanup.
+	// Unknown tokens and live bindings deliberately return false.
+	IsExpiredBusinessRecoveryApproval(ctx context.Context, arg IsExpiredBusinessRecoveryApprovalParams) (bool, error)
 	ListAccountIdentifiers(ctx context.Context, userID pgtype.UUID) ([]AccountIdentifier, error)
 	ListActiveRecoveryContacts(ctx context.Context, arg ListActiveRecoveryContactsParams) ([]RecoveryContact, error)
 	// ListActiveRevokedJTIs returns all JTIs that are still within their JWT's

@@ -22,3 +22,14 @@ func TestBusinessRecoveryEligibilityRequiresClientAuthentication(t *testing.T) {
 		t.Fatal("missing WWW-Authenticate challenge")
 	}
 }
+
+func TestBusinessRecoveryTerminalInvalidationUsesGone(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeBusinessRecoveryGone(rec)
+	if rec.Code != http.StatusGone {
+		t.Fatalf("status=%d body=%s, want 410", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "already inactive") {
+		t.Fatalf("terminal invalidation response is not described: %s", rec.Body.String())
+	}
+}
