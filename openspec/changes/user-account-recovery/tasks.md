@@ -48,6 +48,10 @@
       Extend authenticated business introspection with current state and
       `business_ready`. Test expired, stale, unknown and wrong-client tokens.
 - [ ] Implement the authenticated eligibility and introspection contract.
+      Validate live identity before readiness. Allow only the bounded
+      draft and contact steps while unready, recompute owner eligibility
+      on fresh OIDC, and resume the same draft after setup revokes the
+      earlier session. Check readiness and membership separately.
       Test a local business client, expired return, fresh login, and old
       tokens against running Core with isolated persistence.
 - [ ] Rehearse activation and rollback on local fixtures. Verify restored
