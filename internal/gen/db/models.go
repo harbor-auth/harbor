@@ -18,13 +18,14 @@ type AccountIdentifier struct {
 }
 
 type AccountSecurityState struct {
-	UserID            pgtype.UUID        `json:"user_id"`
-	Region            string             `json:"region"`
-	RecoveryPolicy    string             `json:"recovery_policy"`
-	PolicyVersion     int64              `json:"policy_version"`
-	SessionVersion    int64              `json:"session_version"`
-	BusinessProtected bool               `json:"business_protected"`
-	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	UserID                       pgtype.UUID        `json:"user_id"`
+	Region                       string             `json:"region"`
+	RecoveryPolicy               string             `json:"recovery_policy"`
+	PolicyVersion                int64              `json:"policy_version"`
+	SessionVersion               int64              `json:"session_version"`
+	BusinessProtected            bool               `json:"business_protected"`
+	UpdatedAt                    pgtype.Timestamptz `json:"updated_at"`
+	RecoveryAuthenticatorEnabled bool               `json:"recovery_authenticator_enabled"`
 }
 
 type AccountTokenBinding struct {
@@ -286,6 +287,7 @@ type RecoverySettingsIntent struct {
 	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
 	ConsumedAt          pgtype.Timestamptz `json:"consumed_at"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	FactorID            pgtype.UUID        `json:"factor_id"`
 }
 
 type RecoveryTotpStep struct {

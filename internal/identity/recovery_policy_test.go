@@ -22,6 +22,28 @@ func TestRecoveryPolicyFailsClosed(t *testing.T) {
 	}
 }
 
+func TestCanRemoveRecoveryAuthenticator(t *testing.T) {
+	for _, tc := range []struct {
+		name                                    string
+		policy                                  RecoveryPolicy
+		enabled, hasActive, hasPrimary, hasCode bool
+		want                                    bool
+	}{
+		{"email default", RecoveryPolicyEmail, false, true, true, false, true},
+		{"no active factor", RecoveryPolicyProtected, true, false, false, false, true},
+		{"protected with alternate pair", RecoveryPolicyProtected, true, true, true, true, true},
+		{"protected without saved code", RecoveryPolicyProtected, true, true, true, false, false},
+		{"protected without verified email", RecoveryPolicyProtected, true, true, false, true, false},
+		{"business two-email remains", RecoveryPolicyBusinessTwoEmail, true, true, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CanRemoveRecoveryAuthenticator(tc.policy, tc.enabled, tc.hasActive, tc.hasPrimary, tc.hasCode); got != tc.want {
+				t.Fatalf("CanRemoveRecoveryAuthenticator() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestValidateRecoveryProofCombination(t *testing.T) {
 	tests := []struct {
 		name     string

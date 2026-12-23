@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/harbor-auth/harbor/internal/identity"
 	"github.com/harbor-auth/harbor/internal/mfa"
 )
 
@@ -386,6 +387,24 @@ func (s *Server) DeleteMFAFactor(w http.ResponseWriter, r *http.Request) {
 	if r.PathValue("id") == "" {
 		s.writeError(w, http.StatusBadRequest, "invalid_request", "factor id is required")
 		return
+	}
+	if s.ownerRecovery != nil {
+		var policy string
+		var enabled, hasActive, hasPrimary, hasSavedCode bool
+		err := s.ownerRecovery.pool.QueryRow(r.Context(), `
+SELECT COALESCE((SELECT recovery_policy FROM account_security_state WHERE user_id=$1 AND region=$2),'email'),
+       COALESCE((SELECT recovery_authenticator_enabled FROM account_security_state WHERE user_id=$1 AND region=$2),false),
+       EXISTS (SELECT 1 FROM mfa_factors WHERE user_id=$1 AND region=$2 AND type='totp' AND used),
+       EXISTS (SELECT 1 FROM recovery_contacts WHERE user_id=$1 AND region=$2 AND role='primary' AND active AND verified_at IS NOT NULL),
+	   EXISTS (SELECT 1 FROM recovery_codes WHERE user_id=$1 AND used_at IS NULL)`, userID, s.ownerRecovery.region).Scan(&policy, &enabled, &hasActive, &hasPrimary, &hasSavedCode)
+		if err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
+			return
+		}
+		if !identity.CanRemoveRecoveryAuthenticator(identity.RecoveryPolicy(policy), enabled, hasActive, hasPrimary, hasSavedCode) {
+			s.writeError(w, http.StatusConflict, "recovery_backup_required", "add another recovery method before removing this authenticator")
+			return
+		}
 	}
 
 	if err := s.mfa.Disable(r.Context(), userID); err != nil {

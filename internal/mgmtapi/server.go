@@ -455,6 +455,8 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /security/recovery/contact/verify", s.PostOwnerRecoveryContactVerify)
 	mux.HandleFunc("POST /security/recovery/owner/assertion/begin", s.PostOwnerRecoveryAssertionBegin)
 	mux.HandleFunc("POST /security/recovery/owner/assertion/finish", s.PostOwnerRecoveryAssertionFinish)
+	mux.HandleFunc("POST /security/recovery/authenticator/assertion/begin", s.PostRecoveryAuthenticatorAssertionBegin)
+	mux.HandleFunc("POST /security/recovery/authenticator/assertion/finish", s.PostOwnerRecoveryAssertionFinish)
 	mux.HandleFunc("GET /recovery/factors", s.ListCredentialsByUser)
 	mux.HandleFunc("POST /mfa/enroll", s.PostMFAEnroll)
 	mux.HandleFunc("POST /mfa/activate", s.PostMFAActivate)

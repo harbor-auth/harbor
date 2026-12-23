@@ -75,8 +75,21 @@ const { chromium } = require('playwright');
     try { await page.getByText('Two-email recovery is enabled. Sign in again to see your updated recovery readiness.').waitFor({ timeout: 15000 }); }
     catch (e) { console.error('owner state:', await page.locator('#owner-state').innerText(), 'owner error:', await page.locator('#owner-error').innerText()); throw e; }
     await page.screenshot({ path: 'testdata/owner_recovery_enabled.png', fullPage: true });
+
+    const pending = await page.evaluate(async factorId => fetch('/security/recovery/authenticator/assertion/begin', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ factor_id: factorId }),
+    }));
+    assert.equal(pending.status, 409, 'pending TOTP cannot be opted into recovery');
+
+    const prepared = await page.evaluate(async () => fetch('/__fixture/prepare-auth-consent', { method: 'POST' }));
+    assert.equal(prepared.status, 201);
+    await page.getByRole('button', { name: 'Enable with passkey' }).click();
+    await page.getByText('Authenticator recovery is enabled. Sign in again to refresh your session.').waitFor();
+    const invalidation = await page.evaluate(async () => fetch('/__fixture/check-auth-consent'));
+    assert.equal(invalidation.status, 204, 'consent must cancel an in-flight recovery request and stale the old token');
     assert.deepEqual(errors, [], `browser errors: ${errors.join('; ')}`);
-    console.log('PASS: authenticated owner page, Maybe later, captured contact code, real settings handlers, and CDP WebAuthn assertion');
+    console.log('PASS: owner settings, pending-factor rejection, active-factor consent, and fresh CDP WebAuthn assertion');
   } finally {
     await browser.close();
   }

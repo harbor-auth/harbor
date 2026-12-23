@@ -23,13 +23,14 @@ import (
 const ownerSettingsAssertionCookie = "__Host-harbor-owner-assertion"
 
 type ownerRecoveryState struct {
-	Policy             string `json:"policy"`
-	HasPrimary         bool   `json:"has_primary"`
-	HasBackup          bool   `json:"has_backup"`
-	HasPending         bool   `json:"has_pending"`
-	PendingChallengeID string `json:"pending_challenge_id,omitempty"`
-	PendingVerified    bool   `json:"pending_verified,omitempty"`
-	OwnerEligible      bool   `json:"owner_eligible"`
+	Policy                       string `json:"policy"`
+	HasPrimary                   bool   `json:"has_primary"`
+	HasBackup                    bool   `json:"has_backup"`
+	HasPending                   bool   `json:"has_pending"`
+	PendingChallengeID           string `json:"pending_challenge_id,omitempty"`
+	PendingVerified              bool   `json:"pending_verified,omitempty"`
+	OwnerEligible                bool   `json:"owner_eligible"`
+	AuthenticatorRecoveryEnabled bool   `json:"authenticator_recovery_enabled"`
 }
 
 type ownerContactRequest struct {
@@ -41,6 +42,9 @@ type ownerContactVerifyRequest struct {
 }
 type ownerIntentRequest struct {
 	ChallengeID string `json:"challenge_id"`
+}
+type ownerAuthenticatorIntentRequest struct {
+	FactorID string `json:"factor_id"`
 }
 type ownerIntentResponse struct {
 	IntentID string                        `json:"intent_id"`
@@ -95,6 +99,10 @@ func (s *Server) GetOwnerRecoveryState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := ownerRecoveryState{Policy: state.RecoveryPolicy}
+	if err := s.ownerRecovery.pool.QueryRow(r.Context(), `SELECT recovery_authenticator_enabled FROM account_security_state WHERE user_id=$1 AND region=$2`, uid, s.ownerRecovery.region).Scan(&result.AuthenticatorRecoveryEnabled); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
+		return
+	}
 	for _, c := range contacts {
 		if c.Role == "primary" {
 			result.HasPrimary = true
@@ -330,6 +338,61 @@ func (s *Server) PostOwnerRecoveryAssertionBegin(w http.ResponseWriter, r *http.
 	s.writeJSON(w, http.StatusOK, ownerIntentResponse{IntentID: intent.String(), Options: options})
 }
 
+// PostRecoveryAuthenticatorAssertionBegin binds a fresh passkey assertion to
+// one active TOTP factor before that factor can be used for account recovery.
+func (s *Server) PostRecoveryAuthenticatorAssertionBegin(w http.ResponseWriter, r *http.Request) {
+	if !s.ownerSettingsMutation(w, r) {
+		return
+	}
+	uid, sessionID, ok := s.ownerCaller(w, r)
+	if !ok {
+		return
+	}
+	var req ownerAuthenticatorIntentRequest
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&req) != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid_request", "active authenticator required")
+		return
+	}
+	factor, err := uuid.Parse(req.FactorID)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid_request", "active authenticator required")
+		return
+	}
+	p := s.ownerRecovery
+	if p.settingsPasskeys == nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "passkey verification unavailable")
+		return
+	}
+	uidDB := pgtype.UUID{Bytes: uid, Valid: true}
+	factorDB := pgtype.UUID{Bytes: factor, Valid: true}
+	var active bool
+	if err := p.pool.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM mfa_factors WHERE id=$1 AND user_id=$2 AND region=$3 AND type='totp' AND used)`, factor, uid, p.region).Scan(&active); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
+		return
+	}
+	if !active {
+		s.writeError(w, http.StatusConflict, "recovery_settings_incomplete", "confirm the authenticator first")
+		return
+	}
+	options, key, err := p.settingsPasskeys.BeginLogin(r.Context(), uid[:])
+	if err != nil {
+		s.writeError(w, http.StatusUnauthorized, "passkey_required", "passkey assertion required")
+		return
+	}
+	intent := uuid.New()
+	keyHash := sha256.Sum256([]byte(key))
+	if err := db.New(p.pool).CreateRecoverySettingsIntent(r.Context(), db.CreateRecoverySettingsIntentParams{
+		ID: pgtype.UUID{Bytes: intent, Valid: true}, SessionID: sessionID, WebauthnSessionHash: keyHash[:],
+		FactorID: factorDB, ChangeHash: factor[:], OwnerEligible: false,
+		ExpiresAt: pgtype.Timestamptz{Time: time.Now().UTC().Add(5 * time.Minute), Valid: true}, UserID: uidDB, Region: p.region,
+	}); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "passkey assertion unavailable")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: ownerSettingsAssertionCookie, Value: key, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: 300})
+	s.writeJSON(w, http.StatusOK, ownerIntentResponse{IntentID: intent.String(), Options: options})
+}
+
 func (s *Server) PostOwnerRecoveryAssertionFinish(w http.ResponseWriter, r *http.Request) {
 	if !s.ownerSettingsMutation(w, r) {
 		return
@@ -395,9 +458,25 @@ func (s *Server) PostOwnerRecoveryAssertionFinish(w http.ResponseWriter, r *http
 			return
 		}
 	}
-	rows, err = q.EnableBusinessTwoEmailRecovery(r.Context(), db.EnableBusinessTwoEmailRecoveryParams{UserID: uidDB, Region: s.ownerRecovery.region, IntentID: intentDB, SessionID: sessionID})
-	if err != nil || rows != 1 {
+	if intent.OwnerEligible {
+		rows, err = q.EnableBusinessTwoEmailRecovery(r.Context(), db.EnableBusinessTwoEmailRecoveryParams{UserID: uidDB, Region: s.ownerRecovery.region, IntentID: intentDB, SessionID: sessionID})
+	} else {
+		if !intent.FactorID.Valid {
+			s.writeError(w, http.StatusConflict, "recovery_settings_conflict", "passkey assertion is bound to another change")
+			return
+		}
+		rows, err = q.EnableRecoveryAuthenticator(r.Context(), db.EnableRecoveryAuthenticatorParams{UserID: uidDB, Region: s.ownerRecovery.region, IntentID: intentDB, SessionID: sessionID, FactorID: intent.FactorID})
+	}
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
+		return
+	}
+	if rows != 1 && intent.OwnerEligible {
 		s.writeError(w, http.StatusForbidden, "owner_ineligible", "recovery setup is not currently eligible")
+		return
+	}
+	if rows != 1 {
+		s.writeError(w, http.StatusConflict, "recovery_settings_conflict", "active authenticator is no longer available")
 		return
 	}
 	if _, err = q.CancelPendingRecoveryForSettings(r.Context(), db.CancelPendingRecoveryForSettingsParams{UserID: uidDB, Region: s.ownerRecovery.region}); err != nil {

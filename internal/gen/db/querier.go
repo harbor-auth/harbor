@@ -205,6 +205,12 @@ type Querier interface {
 	DeleteRelyingParty(ctx context.Context, clientID string) error
 	DrainActiveSigningKey(ctx context.Context, retireAfter pgtype.Timestamptz) error
 	EnableBusinessTwoEmailRecovery(ctx context.Context, arg EnableBusinessTwoEmailRecoveryParams) (int64, error)
+	// Enabling an already-confirmed factor is a recovery policy change. Keep the
+	// business delayed two-email policy intact while making mixed proof paths
+	// immediately available. Personal accounts move from email-only to protected.
+	// The account lock is held by the caller and the passkey intent is consumed in
+	// the same transaction.
+	EnableRecoveryAuthenticator(ctx context.Context, arg EnableRecoveryAuthenticatorParams) (int64, error)
 	// Queries for the revocation_outbox table (durable theft-signal delivery;
 	// DESIGN §3.5, §3.5.2, §10). The query IS the contract (DESIGN §1.3):
 	// `sqlc generate` (via @codegen) produces typed Go — never hand-write DB types.

@@ -90,6 +90,17 @@ func ValidateRecoveryPolicy(policy RecoveryPolicy, businessProtected bool) error
 	return nil
 }
 
+// CanRemoveRecoveryAuthenticator keeps a protected personal account's final
+// usable backup in place. A verified email and an unused saved account recovery
+// code form an alternate pair after the authenticator is removed. Business
+// two-email recovery remains available independently.
+func CanRemoveRecoveryAuthenticator(policy RecoveryPolicy, enabled, hasActiveFactor, hasVerifiedPrimary, hasUnusedSavedCode bool) bool {
+	if !enabled || !hasActiveFactor || policy != RecoveryPolicyProtected {
+		return true
+	}
+	return hasVerifiedPrimary && hasUnusedSavedCode
+}
+
 // RecoveryCodeVerifier returns a keyed verifier suitable for the
 // recovery_request_contacts.code_verifier column. Callers must supply a
 // dedicated secret key (never a logging or encryption key) and bind the code

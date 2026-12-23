@@ -233,8 +233,9 @@ RETURNING attempts;
 INSERT INTO recovery_totp_steps(user_id,region,factor_id,time_step)
 SELECT u.id,u.region,f.id,sqlc.arg(time_step)
 FROM users u JOIN mfa_factors f ON f.user_id=u.id AND f.region=u.region
+JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
 WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region)
- AND f.id=sqlc.arg(factor_id) AND f.type='totp'
+ AND f.id=sqlc.arg(factor_id) AND f.type='totp' AND f.used AND s.recovery_authenticator_enabled
 ON CONFLICT DO NOTHING;
 
 -- name: BindAccountToken :execrows
@@ -349,8 +350,8 @@ FROM users u WHERE p.id=sqlc.arg(id) AND p.user_id=sqlc.arg(user_id) AND p.regio
  AND p.expires_at>now() AND p.attempts<5 AND u.id=p.user_id AND u.region=p.region;
 
 -- name: CreateRecoverySettingsIntent :exec
-INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,pending_contact_id,change_hash,owner_eligible,expires_at)
-SELECT sqlc.arg(id),u.id,u.region,sqlc.arg(session_id),sqlc.arg(webauthn_session_hash),sqlc.narg(pending_contact_id),sqlc.arg(change_hash),sqlc.arg(owner_eligible),sqlc.arg(expires_at)
+INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,pending_contact_id,factor_id,change_hash,owner_eligible,expires_at)
+SELECT sqlc.arg(id),u.id,u.region,sqlc.arg(session_id),sqlc.arg(webauthn_session_hash),sqlc.narg(pending_contact_id),sqlc.narg(factor_id),sqlc.arg(change_hash),sqlc.arg(owner_eligible),sqlc.arg(expires_at)
 FROM users u WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active';
 
 -- name: LockRecoverySettingsIntent :one
@@ -377,6 +378,23 @@ WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region) AND u.id=s.user_
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.address_hash=i.change_hash)
  AND EXISTS (SELECT 1 FROM business_recovery_decision_heads h JOIN business_recovery_eligibility e ON e.token_id=h.token_id AND e.user_id=h.user_id AND e.region=h.region AND e.client_id=h.client_id JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
   WHERE h.user_id=s.user_id AND h.region=s.region AND h.client_id=b.client_id AND h.owner_eligible AND e.owner_eligible AND e.operation='record' AND e.decision_version=h.decision_version AND b.expires_at>now() AND b.session_version=s.session_version);
+
+-- Enabling an already-confirmed factor is a recovery policy change. Keep the
+-- business delayed two-email policy intact while making mixed proof paths
+-- immediately available. Personal accounts move from email-only to protected.
+-- The account lock is held by the caller and the passkey intent is consumed in
+-- the same transaction.
+-- name: EnableRecoveryAuthenticator :execrows
+UPDATE account_security_state s SET
+ recovery_policy=CASE WHEN s.business_protected THEN s.recovery_policy ELSE 'protected' END,
+ recovery_authenticator_enabled=true,
+ policy_version=s.policy_version+1,session_version=s.session_version+1,updated_at=now()
+FROM users u,recovery_settings_intents i
+WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region) AND u.id=s.user_id AND u.region=s.region
+ AND i.id=sqlc.arg(intent_id) AND i.user_id=s.user_id AND i.region=s.region
+ AND i.session_id=sqlc.arg(session_id) AND i.expires_at>now() AND i.consumed_at IS NULL AND NOT i.owner_eligible
+ AND i.factor_id=sqlc.arg(factor_id)
+ AND EXISTS (SELECT 1 FROM mfa_factors f WHERE f.id=sqlc.arg(factor_id) AND f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used);
 
 -- name: CancelPendingRecoveryForSettings :execrows
 UPDATE recovery_requests SET state='canceled',canceled_at=now()
@@ -410,7 +428,7 @@ SELECT EXISTS (
    (s.recovery_policy='business_two_email' AND EXISTS (SELECT 1 FROM recovery_contacts p WHERE p.user_id=s.user_id AND p.region=s.region AND p.role='primary' AND p.active AND p.verified_at IS NOT NULL) AND EXISTS (SELECT 1 FROM recovery_contacts b WHERE b.user_id=s.user_id AND b.region=s.region AND b.role='backup' AND b.active AND b.verified_at IS NOT NULL))
    OR (SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')>=2
    OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
-   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND NOT f.used)
+   OR (s.recovery_authenticator_enabled AND EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used))
   )
 );
 

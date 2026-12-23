@@ -268,8 +268,9 @@ const consumeRecoveryTOTPTimeStep = `-- name: ConsumeRecoveryTOTPTimeStep :execr
 INSERT INTO recovery_totp_steps(user_id,region,factor_id,time_step)
 SELECT u.id,u.region,f.id,$1
 FROM users u JOIN mfa_factors f ON f.user_id=u.id AND f.region=u.region
+JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
 WHERE u.id=$2 AND u.region=$3
- AND f.id=$4 AND f.type='totp'
+ AND f.id=$4 AND f.type='totp' AND f.used AND s.recovery_authenticator_enabled
 ON CONFLICT DO NOTHING
 `
 
@@ -428,9 +429,9 @@ func (q *Queries) CreateRecoveryRequest(ctx context.Context, arg CreateRecoveryR
 }
 
 const createRecoverySettingsIntent = `-- name: CreateRecoverySettingsIntent :exec
-INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,pending_contact_id,change_hash,owner_eligible,expires_at)
-SELECT $1,u.id,u.region,$2,$3,$4,$5,$6,$7
-FROM users u WHERE u.id=$8 AND u.region=$9 AND u.status='active'
+INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,pending_contact_id,factor_id,change_hash,owner_eligible,expires_at)
+SELECT $1,u.id,u.region,$2,$3,$4,$5,$6,$7,$8
+FROM users u WHERE u.id=$9 AND u.region=$10 AND u.status='active'
 `
 
 type CreateRecoverySettingsIntentParams struct {
@@ -438,6 +439,7 @@ type CreateRecoverySettingsIntentParams struct {
 	SessionID           string             `json:"session_id"`
 	WebauthnSessionHash []byte             `json:"webauthn_session_hash"`
 	PendingContactID    pgtype.UUID        `json:"pending_contact_id"`
+	FactorID            pgtype.UUID        `json:"factor_id"`
 	ChangeHash          []byte             `json:"change_hash"`
 	OwnerEligible       bool               `json:"owner_eligible"`
 	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
@@ -451,6 +453,7 @@ func (q *Queries) CreateRecoverySettingsIntent(ctx context.Context, arg CreateRe
 		arg.SessionID,
 		arg.WebauthnSessionHash,
 		arg.PendingContactID,
+		arg.FactorID,
 		arg.ChangeHash,
 		arg.OwnerEligible,
 		arg.ExpiresAt,
@@ -521,6 +524,46 @@ func (q *Queries) EnableBusinessTwoEmailRecovery(ctx context.Context, arg Enable
 		arg.Region,
 		arg.IntentID,
 		arg.SessionID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const enableRecoveryAuthenticator = `-- name: EnableRecoveryAuthenticator :execrows
+UPDATE account_security_state s SET
+ recovery_policy=CASE WHEN s.business_protected THEN s.recovery_policy ELSE 'protected' END,
+ recovery_authenticator_enabled=true,
+ policy_version=s.policy_version+1,session_version=s.session_version+1,updated_at=now()
+FROM users u,recovery_settings_intents i
+WHERE s.user_id=$1 AND s.region=$2 AND u.id=s.user_id AND u.region=s.region
+ AND i.id=$3 AND i.user_id=s.user_id AND i.region=s.region
+ AND i.session_id=$4 AND i.expires_at>now() AND i.consumed_at IS NULL AND NOT i.owner_eligible
+ AND i.factor_id=$5
+ AND EXISTS (SELECT 1 FROM mfa_factors f WHERE f.id=$5 AND f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used)
+`
+
+type EnableRecoveryAuthenticatorParams struct {
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	IntentID  pgtype.UUID `json:"intent_id"`
+	SessionID string      `json:"session_id"`
+	FactorID  pgtype.UUID `json:"factor_id"`
+}
+
+// Enabling an already-confirmed factor is a recovery policy change. Keep the
+// business delayed two-email policy intact while making mixed proof paths
+// immediately available. Personal accounts move from email-only to protected.
+// The account lock is held by the caller and the passkey intent is consumed in
+// the same transaction.
+func (q *Queries) EnableRecoveryAuthenticator(ctx context.Context, arg EnableRecoveryAuthenticatorParams) (int64, error) {
+	result, err := q.db.Exec(ctx, enableRecoveryAuthenticator,
+		arg.UserID,
+		arg.Region,
+		arg.IntentID,
+		arg.SessionID,
+		arg.FactorID,
 	)
 	if err != nil {
 		return 0, err
@@ -620,7 +663,7 @@ func (q *Queries) GetAcceptedRecoveryAlertPayload(ctx context.Context, arg GetAc
 
 const getAccountSecurityState = `-- name: GetAccountSecurityState :one
 
-SELECT s.user_id, s.region, s.recovery_policy, s.policy_version, s.session_version, s.business_protected, s.updated_at FROM account_security_state s
+SELECT s.user_id, s.region, s.recovery_policy, s.policy_version, s.session_version, s.business_protected, s.updated_at, s.recovery_authenticator_enabled FROM account_security_state s
 JOIN users u ON u.id = s.user_id AND u.region = s.region
 WHERE s.user_id = $1 AND s.region = $2
 `
@@ -643,6 +686,7 @@ func (q *Queries) GetAccountSecurityState(ctx context.Context, arg GetAccountSec
 		&i.SessionVersion,
 		&i.BusinessProtected,
 		&i.UpdatedAt,
+		&i.RecoveryAuthenticatorEnabled,
 	)
 	return i, err
 }
@@ -680,7 +724,7 @@ SELECT EXISTS (
    (s.recovery_policy='business_two_email' AND EXISTS (SELECT 1 FROM recovery_contacts p WHERE p.user_id=s.user_id AND p.region=s.region AND p.role='primary' AND p.active AND p.verified_at IS NOT NULL) AND EXISTS (SELECT 1 FROM recovery_contacts b WHERE b.user_id=s.user_id AND b.region=s.region AND b.role='backup' AND b.active AND b.verified_at IS NOT NULL))
    OR (SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')>=2
    OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
-   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND NOT f.used)
+   OR (s.recovery_authenticator_enabled AND EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used))
   )
 )
 `
@@ -1023,7 +1067,7 @@ func (q *Queries) ListRecoveryRequestContacts(ctx context.Context, arg ListRecov
 }
 
 const lockRecoveryAccount = `-- name: LockRecoveryAccount :one
-SELECT s.user_id, s.region, s.recovery_policy, s.policy_version, s.session_version, s.business_protected, s.updated_at FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
+SELECT s.user_id, s.region, s.recovery_policy, s.policy_version, s.session_version, s.business_protected, s.updated_at, s.recovery_authenticator_enabled FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
 WHERE s.user_id=$1 AND s.region=$2 FOR UPDATE OF s
 `
 
@@ -1043,6 +1087,7 @@ func (q *Queries) LockRecoveryAccount(ctx context.Context, arg LockRecoveryAccou
 		&i.SessionVersion,
 		&i.BusinessProtected,
 		&i.UpdatedAt,
+		&i.RecoveryAuthenticatorEnabled,
 	)
 	return i, err
 }
@@ -1081,7 +1126,7 @@ func (q *Queries) LockRecoveryRequest(ctx context.Context, arg LockRecoveryReque
 }
 
 const lockRecoverySettingsIntent = `-- name: LockRecoverySettingsIntent :one
-SELECT i.id, i.user_id, i.region, i.session_id, i.webauthn_session_hash, i.pending_contact_id, i.change_hash, i.owner_eligible, i.expires_at, i.consumed_at, i.created_at FROM recovery_settings_intents i JOIN users u ON u.id=i.user_id AND u.region=i.region
+SELECT i.id, i.user_id, i.region, i.session_id, i.webauthn_session_hash, i.pending_contact_id, i.change_hash, i.owner_eligible, i.expires_at, i.consumed_at, i.created_at, i.factor_id FROM recovery_settings_intents i JOIN users u ON u.id=i.user_id AND u.region=i.region
 WHERE i.id=$1 AND i.user_id=$2 AND i.region=$3
  AND i.session_id=$4 AND i.expires_at>now() AND i.consumed_at IS NULL FOR UPDATE OF i
 `
@@ -1113,6 +1158,7 @@ func (q *Queries) LockRecoverySettingsIntent(ctx context.Context, arg LockRecove
 		&i.ExpiresAt,
 		&i.ConsumedAt,
 		&i.CreatedAt,
+		&i.FactorID,
 	)
 	return i, err
 }
@@ -1514,7 +1560,7 @@ FROM users u WHERE u.id = $3 AND u.region = $4
 ON CONFLICT (user_id) DO UPDATE SET recovery_policy = EXCLUDED.recovery_policy,
  policy_version = account_security_state.policy_version + 1,
  business_protected = EXCLUDED.business_protected, updated_at = now()
-RETURNING user_id, region, recovery_policy, policy_version, session_version, business_protected, updated_at
+RETURNING user_id, region, recovery_policy, policy_version, session_version, business_protected, updated_at, recovery_authenticator_enabled
 `
 
 type UpsertAccountSecurityStateParams struct {
@@ -1540,6 +1586,7 @@ func (q *Queries) UpsertAccountSecurityState(ctx context.Context, arg UpsertAcco
 		&i.SessionVersion,
 		&i.BusinessProtected,
 		&i.UpdatedAt,
+		&i.RecoveryAuthenticatorEnabled,
 	)
 	return i, err
 }
