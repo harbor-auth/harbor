@@ -8,12 +8,14 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/google/uuid"
 	db "github.com/harbor-auth/harbor/internal/gen/db"
+	"github.com/harbor-auth/harbor/internal/identity"
 	"github.com/harbor-auth/harbor/internal/recoverymail"
 	"github.com/harbor-auth/harbor/internal/signup"
 	"github.com/jackc/pgx/v5"
@@ -21,6 +23,7 @@ import (
 )
 
 const ownerSettingsAssertionCookie = "__Host-harbor-owner-assertion"
+const recoveryCodesChangeBinding = "account-recovery-code-rotation-v1"
 
 type ownerRecoveryState struct {
 	Policy                       string `json:"policy"`
@@ -393,7 +396,53 @@ func (s *Server) PostRecoveryAuthenticatorAssertionBegin(w http.ResponseWriter, 
 	s.writeJSON(w, http.StatusOK, ownerIntentResponse{IntentID: intent.String(), Options: options})
 }
 
+// PostRecoveryCodesAssertionBegin starts a fresh passkey check for creating or
+// rotating account recovery codes. The intent is bound to this session and
+// exact change; MFA fallback codes use a separate endpoint and store.
+func (s *Server) PostRecoveryCodesAssertionBegin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	if !s.ownerSettingsMutation(w, r) {
+		return
+	}
+	uid, sessionID, ok := s.ownerCaller(w, r)
+	if !ok {
+		return
+	}
+	p := s.ownerRecovery
+	if p.settingsPasskeys == nil || s.recoveryCodes == nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+		return
+	}
+	options, key, err := p.settingsPasskeys.BeginLogin(r.Context(), uid[:])
+	if err != nil {
+		s.writeError(w, http.StatusUnauthorized, "passkey_required", "passkey assertion required")
+		return
+	}
+	intent := uuid.New()
+	keyHash := sha256.Sum256([]byte(key))
+	uidDB := pgtype.UUID{Bytes: uid, Valid: true}
+	var policyVersion int64
+	if err := p.pool.QueryRow(r.Context(), `SELECT policy_version FROM account_security_state WHERE user_id=$1 AND region=$2`, uid, p.region).Scan(&policyVersion); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
+		return
+	}
+	changeBinding := []byte(recoveryCodesChangeBinding + ":" + strconv.FormatInt(policyVersion, 10))
+	if err := db.New(p.pool).CreateRecoverySettingsIntent(r.Context(), db.CreateRecoverySettingsIntentParams{
+		ID: pgtype.UUID{Bytes: intent, Valid: true}, SessionID: sessionID, WebauthnSessionHash: keyHash[:],
+		ChangeHash: changeBinding, ExpiresAt: pgtype.Timestamptz{Time: time.Now().UTC().Add(5 * time.Minute), Valid: true},
+		UserID: uidDB, Region: p.region,
+	}); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "passkey assertion unavailable")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: ownerSettingsAssertionCookie, Value: key, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: 300})
+	s.writeJSON(w, http.StatusOK, ownerIntentResponse{IntentID: intent.String(), Options: options})
+}
+
 func (s *Server) PostOwnerRecoveryAssertionFinish(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	if !s.ownerSettingsMutation(w, r) {
 		return
 	}
@@ -445,6 +494,58 @@ func (s *Server) PostOwnerRecoveryAssertionFinish(w http.ResponseWriter, r *http
 		return
 	}
 	var rows int64
+	codeIntentPrefix := recoveryCodesChangeBinding + ":"
+	if strings.HasPrefix(string(intent.ChangeHash), codeIntentPrefix) {
+		expectedVersion, parseErr := strconv.ParseInt(strings.TrimPrefix(string(intent.ChangeHash), codeIntentPrefix), 10, 64)
+		state, stateErr := q.GetAccountSecurityState(r.Context(), db.GetAccountSecurityStateParams{UserID: uidDB, Region: s.ownerRecovery.region})
+		if parseErr != nil || stateErr != nil || expectedVersion != state.PolicyVersion {
+			s.writeError(w, http.StatusConflict, "recovery_settings_conflict", "recovery settings changed; start again")
+			return
+		}
+		codes, generateErr := s.recoveryCodes.GenerateCodes(identity.DefaultCodeCount)
+		if generateErr != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+			return
+		}
+		if err = q.DeleteRecoveryCodesByUser(r.Context(), uidDB); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+			return
+		}
+		createdAt := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
+		params := make([]db.InsertRecoveryCodesParams, 0, len(codes))
+		plaintext := make([]string, 0, len(codes))
+		for _, code := range codes {
+			params = append(params, db.InsertRecoveryCodesParams{
+				ID: pgtype.UUID{Bytes: uuid.New(), Valid: true}, UserID: uidDB,
+				CodeHash: code.Hash, Salt: code.Salt, CreatedAt: createdAt,
+			})
+			plaintext = append(plaintext, code.Plaintext)
+		}
+		if _, err = q.InsertRecoveryCodes(r.Context(), params); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+			return
+		}
+		rows, err = q.AdvanceRecoveryCodesVersion(r.Context(), db.AdvanceRecoveryCodesVersionParams{UserID: uidDB, Region: s.ownerRecovery.region})
+		if err != nil || rows != 1 {
+			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+			return
+		}
+		if _, err = q.CancelPendingRecoveryForSettings(r.Context(), db.CancelPendingRecoveryForSettingsParams{UserID: uidDB, Region: s.ownerRecovery.region}); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+			return
+		}
+		rows, err = q.ConsumeRecoverySettingsIntent(r.Context(), db.ConsumeRecoverySettingsIntentParams{ID: intentDB, UserID: uidDB, Region: s.ownerRecovery.region, SessionID: sessionID})
+		if err != nil || rows != 1 {
+			s.writeError(w, http.StatusConflict, "recovery_settings_conflict", "passkey assertion expired or used")
+			return
+		}
+		if err = tx.Commit(r.Context()); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+			return
+		}
+		s.writeJSON(w, http.StatusOK, recoveryCodesResponse{Codes: plaintext, Count: len(plaintext)})
+		return
+	}
 	if intent.PendingContactID.Valid {
 		contactID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 		rows, err = q.ActivatePendingRecoveryContact(r.Context(), db.ActivatePendingRecoveryContactParams{ID: intent.PendingContactID, UserID: uidDB, Region: s.ownerRecovery.region, ContactID: contactID})

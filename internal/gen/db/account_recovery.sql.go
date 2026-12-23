@@ -88,6 +88,25 @@ func (q *Queries) AdvanceAccountSessionVersion(ctx context.Context, arg AdvanceA
 	return session_version, err
 }
 
+const advanceRecoveryCodesVersion = `-- name: AdvanceRecoveryCodesVersion :execrows
+UPDATE account_security_state
+SET policy_version=policy_version+1,session_version=session_version+1,updated_at=now()
+WHERE user_id=$1 AND region=$2
+`
+
+type AdvanceRecoveryCodesVersionParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) AdvanceRecoveryCodesVersion(ctx context.Context, arg AdvanceRecoveryCodesVersionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, advanceRecoveryCodesVersion, arg.UserID, arg.Region)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const bindAccountToken = `-- name: BindAccountToken :execrows
 INSERT INTO account_token_bindings(token_id,user_id,region,client_id,session_version,expires_at)
 SELECT $1,s.user_id,s.region,$2,s.session_version,$3

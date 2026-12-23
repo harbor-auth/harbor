@@ -400,6 +400,11 @@ WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region) AND u.id=s.user_
 UPDATE recovery_requests SET state='canceled',canceled_at=now()
 WHERE user_id=sqlc.arg(user_id) AND region=sqlc.arg(region) AND state IN ('pending','verified');
 
+-- name: AdvanceRecoveryCodesVersion :execrows
+UPDATE account_security_state
+SET policy_version=policy_version+1,session_version=session_version+1,updated_at=now()
+WHERE user_id=sqlc.arg(user_id) AND region=sqlc.arg(region);
+
 -- name: InsertRecoverySettingsMail :execrows
 INSERT INTO recovery_mail_deliveries(id,user_id,region,message_kind,idempotency_key,payload_encrypted)
 SELECT sqlc.arg(id),u.id,u.region,'settings_verification',sqlc.arg(idempotency_key),sqlc.arg(payload_encrypted)

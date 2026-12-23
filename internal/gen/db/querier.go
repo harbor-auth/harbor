@@ -14,6 +14,7 @@ type Querier interface {
 	ActivatePendingRecoveryContact(ctx context.Context, arg ActivatePendingRecoveryContactParams) (int64, error)
 	AddRecoveryRequestContact(ctx context.Context, arg AddRecoveryRequestContactParams) (int64, error)
 	AdvanceAccountSessionVersion(ctx context.Context, arg AdvanceAccountSessionVersionParams) (int64, error)
+	AdvanceRecoveryCodesVersion(ctx context.Context, arg AdvanceRecoveryCodesVersionParams) (int64, error)
 	ApplyCloudClientMutation(ctx context.Context, arg ApplyCloudClientMutationParams) ([]byte, error)
 	ApplyCloudClientOperation(ctx context.Context, arg ApplyCloudClientOperationParams) ([]byte, error)
 	BindAccountToken(ctx context.Context, arg BindAccountTokenParams) (int64, error)

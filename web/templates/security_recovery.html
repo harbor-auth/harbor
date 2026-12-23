@@ -22,7 +22,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
     <div class="notice"><strong>Skip the wait:</strong> an authenticator app plus either your email or a saved recovery code can recover your account immediately. A spare passkey and saved recovery codes are useful backups too.</div>
     <h3>Personal recovery</h3>
     <p>Email recovery is available by default. You can add another recovery method to use a protected two-proof recovery path. Harbor verifies a new recovery address before it can be used, and it is kept separate from sign-in and app contact details.</p>
-    <div class="actions"><button class="button" type="button" id="add-app">Add an authenticator app</button><a class="button secondary" href="/signup/recovery">Manage saved recovery codes</a></div>
+    <div class="actions"><button class="button" type="button" id="add-app">Add an authenticator app</button><button class="button secondary" type="button" id="rotate-recovery-codes">Create or replace account recovery codes</button></div>
+    <div class="setup" id="account-recovery-codes" hidden>
+      <h3>Account recovery codes</h3>
+      <p>These codes replace your old account recovery codes. Save the new set now. Each code works once. MFA fallback codes are separate.</p>
+      <ul class="codes" id="account-recovery-code-list"></ul>
+      <p id="account-recovery-code-status" role="status" aria-live="polite"></p>
+    </div>
     <div class="setup" id="app-setup" hidden>
       <h3>Connect your authenticator app</h3>
       <p>Open the setup link in your authenticator app, or enter this key manually:</p>
@@ -87,6 +93,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
   function decode64(value){var s=value.replace(/-/g,"+").replace(/_/g,"/");while(s.length%4)s+="=";return Uint8Array.from(atob(s),function(c){return c.charCodeAt(0);});}
   function encode64(value){return btoa(String.fromCharCode.apply(null,new Uint8Array(value))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/g,"");}
   function assertionJSON(credential){var r=credential.response;return {id:credential.id,rawId:encode64(credential.rawId),type:credential.type,response:{authenticatorData:encode64(r.authenticatorData),clientDataJSON:encode64(r.clientDataJSON),signature:encode64(r.signature),userHandle:r.userHandle?encode64(r.userHandle):null}};}
+  document.getElementById("rotate-recovery-codes").addEventListener("click",async function(){
+    var button=this,statusBox=document.getElementById("account-recovery-code-status");button.disabled=true;statusBox.textContent="Confirm this change with your passkey.";
+    try {var begin=await request("/security/recovery/codes/assertion/begin",{});if(!begin.ok)throw Error();var b=await begin.json(),o=b.options.publicKey;o.challenge=decode64(o.challenge);if(o.allowCredentials)o.allowCredentials=o.allowCredentials.map(function(c){return Object.assign({},c,{id:decode64(c.id)});});var credential=await navigator.credentials.get({publicKey:o});var finish=await request("/security/recovery/codes/assertion/finish",{intent_id:b.intent_id,assertion:assertionJSON(credential)});if(!finish.ok)throw Error();var data=await finish.json(),list=document.getElementById("account-recovery-code-list");list.replaceChildren();data.codes.forEach(function(value){var item=document.createElement("li");item.textContent=value;list.appendChild(item);});document.getElementById("account-recovery-codes").hidden=false;statusBox.textContent="Save these codes now. Harbor will not show them again.";button.disabled=false;}
+    catch(e){statusBox.textContent="Passkey confirmation failed or expired. Your current codes remain valid. Start again.";button.disabled=false;}
+  });
   var authRecoveryPanel=document.getElementById("authenticator-recovery"), authRecoveryStatus=document.getElementById("authenticator-recovery-status"), authRecoveryButton=document.getElementById("enable-authenticator-recovery"), activeFactorId="";
   function loadAuthenticatorRecovery(){return Promise.all([
     fetch("/security/recovery/state",{credentials:"same-origin",cache:"no-store"}),

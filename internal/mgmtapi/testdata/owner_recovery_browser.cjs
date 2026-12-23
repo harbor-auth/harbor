@@ -71,25 +71,40 @@ const { chromium } = require('playwright');
     const assertionBegin = page.waitForResponse(r => r.url().endsWith('/security/recovery/owner/assertion/begin'));
     await page.getByRole('button', { name: 'Confirm two-email recovery with passkey' }).click();
     const beginResponse = await assertionBegin;
-    assert.match(await beginResponse.headerValue('set-cookie'), /__Host-harbor-owner-assertion/);
+    assert.equal(beginResponse.status(), 200, await beginResponse.text());
+    assert.match(await beginResponse.headerValue('set-cookie') || '', /__Host-harbor-owner-assertion/);
     try { await page.getByText('Two-email recovery is enabled. Sign in again to see your updated recovery readiness.').waitFor({ timeout: 15000 }); }
     catch (e) { console.error('owner state:', await page.locator('#owner-state').innerText(), 'owner error:', await page.locator('#owner-error').innerText()); throw e; }
     await page.screenshot({ path: 'testdata/owner_recovery_enabled.png', fullPage: true });
 
-    const pending = await page.evaluate(async factorId => fetch('/security/recovery/authenticator/assertion/begin', {
+    const pending = await page.evaluate(async factorId => (await fetch('/security/recovery/authenticator/assertion/begin', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ factor_id: factorId }),
-    }));
-    assert.equal(pending.status, 409, 'pending TOTP cannot be opted into recovery');
+    })).status, fixture.pendingFactorId);
+    assert.equal(pending, 409, 'pending TOTP cannot be opted into recovery');
 
-    const prepared = await page.evaluate(async () => fetch('/__fixture/prepare-auth-consent', { method: 'POST' }));
-    assert.equal(prepared.status, 201);
+    const prepared = await page.evaluate(async () => (await fetch('/__fixture/prepare-auth-consent', { method: 'POST' })).status);
+    assert.equal(prepared, 201);
     await page.getByRole('button', { name: 'Enable with passkey' }).click();
-    await page.getByText('Authenticator recovery is enabled. Sign in again to refresh your session.').waitFor();
-    const invalidation = await page.evaluate(async () => fetch('/__fixture/check-auth-consent'));
-    assert.equal(invalidation.status, 204, 'consent must cancel an in-flight recovery request and stale the old token');
+    await page.waitForFunction(() => document.getElementById('authenticator-recovery-status').textContent.includes('Authenticator recovery is enabled. Sign in again to refresh your session.'));
+    const invalidation = await page.evaluate(async () => (await fetch('/__fixture/check-auth-consent')).status);
+    assert.equal(invalidation, 204, 'consent must cancel an in-flight recovery request and stale the old token');
+
+    const codeFinish = page.waitForResponse(r => r.url().endsWith('/security/recovery/codes/assertion/finish'));
+    await page.getByRole('button', { name: 'Create or replace account recovery codes' }).click();
+    const codeFinishResponse = await codeFinish;
+    assert.equal(codeFinishResponse.status(), 200);
+    assert.match(codeFinishResponse.headers()['cache-control'] || '', /no-store/i);
+    await page.getByText('Save these codes now. Harbor will not show them again.').waitFor();
+    const firstSet = await page.locator('#account-recovery-code-list li').allTextContents();
+    assert.equal(firstSet.length, 10);
+    await page.getByRole('button', { name: 'Create or replace account recovery codes' }).click();
+    await page.getByText('Save these codes now. Harbor will not show them again.').waitFor();
+    const secondSet = await page.locator('#account-recovery-code-list li').allTextContents();
+    assert.equal(secondSet.length, 10);
+    assert.notDeepEqual(secondSet, firstSet, 'confirmed rotation must replace the prior set');
     assert.deepEqual(errors, [], `browser errors: ${errors.join('; ')}`);
-    console.log('PASS: owner settings, pending-factor rejection, active-factor consent, and fresh CDP WebAuthn assertion');
+    console.log('PASS: owner settings, active-factor consent, and fresh passkey confirmation for account recovery code issuance and rotation');
   } finally {
     await browser.close();
   }

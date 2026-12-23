@@ -31,6 +31,7 @@ import (
 	"github.com/harbor-auth/harbor/internal/crypto"
 	"github.com/harbor-auth/harbor/internal/gen/db"
 	"github.com/harbor-auth/harbor/internal/identity"
+	"github.com/harbor-auth/harbor/internal/mfa"
 	"github.com/harbor-auth/harbor/internal/mgmtapi"
 	"github.com/harbor-auth/harbor/internal/signup"
 	"github.com/harbor-auth/harbor/internal/webauthn"
@@ -200,7 +201,7 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	if err = versionStore.BindAccessToken(ctx, "fixture-before", enrolled.UserID, "EU", clientID, ver, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if ok, e := versionStore.RecordBusinessEligibility(ctx, "fixture-before", clientID, "EU", true); e != nil || !ok {
+	if ok, e := versionStore.RecordVersionedBusinessDecision(ctx, "fixture-before", clientID, "EU", "record", true, time.Now().UnixNano()); e != nil || !ok {
 		t.Fatalf("seed owner eligibility: %v %v", ok, e)
 	}
 	passkeySessions := webauthn.NewRedisSessionStore(rc, 5*time.Minute)
@@ -209,11 +210,14 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	protocol.WithOwnerSettingsPasskeys(passkeyService)
+	activeFactorID := uuid.New()
 	api, err := mgmtapi.New(enroller, enrollSessions, browserRegistrationStore{}, "https://127.0.0.1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	api.WithOwnerRecovery(protocol).WithCallerSource(browserCaller{})
+	api.WithOwnerRecovery(protocol).WithCallerSource(browserCaller{}).WithRecovery(identity.NewRecoveryManager(), nil, nil, nil).WithMFA(browserMFAFactors{
+		{ID: activeFactorID.String(), Type: mfa.FactorTypeTOTP, Used: true},
+	})
 	templates, err := web.ParseDashboardTemplates()
 	if err != nil {
 		t.Fatal(err)
@@ -308,7 +312,6 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	https.Listener = fixtureListener
 	https.StartTLS()
 	defer https.Close()
-	activeFactorID := uuid.New()
 	if _, err = pool.Exec(ctx, "INSERT INTO mfa_factors (id,user_id,region,type,secret,used) VALUES ($1,$2,'EU','totp',decode('01','hex'),true)", activeFactorID, uid); err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +354,7 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	if err = versionStore.BindAccessToken(ctx, "fixture-after", enrolled.UserID, "EU", clientID, newVersion, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if ok, e := versionStore.RecordBusinessEligibility(ctx, "fixture-after", clientID, "EU", true); e != nil || !ok {
+	if ok, e := versionStore.RecordVersionedBusinessDecision(ctx, "fixture-after", clientID, "EU", "record", true, time.Now().UnixNano()); e != nil || !ok {
 		t.Fatalf("new login eligibility: %v %v", ok, e)
 	}
 	if ready, e := versionStore.BusinessRecoveryReady(ctx, "fixture-after", clientID, "EU"); e != nil || !ready {
@@ -374,6 +377,21 @@ func recoveryChromeExecutable(t *testing.T) string {
 }
 
 type browserSignupMail struct{ code string }
+
+type browserMFAFactors []mfa.Factor
+
+func (browserMFAFactors) Enroll(context.Context, string) (*mfa.EnrollResult, error) {
+	return nil, mfa.ErrNotEnrolled
+}
+func (browserMFAFactors) Activate(context.Context, string, string) error { return mfa.ErrNotEnrolled }
+func (browserMFAFactors) Verify(context.Context, string, string) error   { return mfa.ErrNotEnrolled }
+func (browserMFAFactors) VerifyRecoveryCode(context.Context, string, string) error {
+	return mfa.ErrNotEnrolled
+}
+func (f browserMFAFactors) ListFactors(context.Context, string) ([]mfa.Factor, error) {
+	return []mfa.Factor(f), nil
+}
+func (browserMFAFactors) Disable(context.Context, string) error { return mfa.ErrNotEnrolled }
 
 func (m *browserSignupMail) SendCode(_ context.Context, _, code string) error {
 	m.code = code
