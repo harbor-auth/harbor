@@ -13,6 +13,7 @@ import (
 
 	"github.com/harbor-auth/harbor/internal/identity"
 	"github.com/harbor-auth/harbor/internal/region"
+	"github.com/jackc/pgx/v5"
 )
 
 // maxRecoveryBody caps recovery request bodies. They carry only small JSON
@@ -24,6 +25,16 @@ const maxRecoveryBody = 4 * 1024
 // recoveryCeremonyTTL bounds how long a recovery ceremony (begin → complete)
 // stays valid. Recovery is a single, contiguous flow, so the window is short.
 const recoveryCeremonyTTL = 10 * time.Minute
+
+type recoverySkipQueryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func signupRecoverySkipEligible(ctx context.Context, q recoverySkipQueryer, userID, region string) (bool, error) {
+	var eligible bool
+	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region WHERE s.user_id=$1 AND s.region=$2 AND u.status='active' AND s.recovery_policy='email' AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL))`, userID, region).Scan(&eligible)
+	return eligible, err
+}
 
 // RecoveryScopedSessionCookieName carries the scoped enrollment-only session
 // token established by a successful POST /recovery/complete. The user may ONLY
@@ -788,8 +799,8 @@ func (s *Server) PostRecoveryAcknowledge(w http.ResponseWriter, r *http.Request)
 			s.writeError(w, http.StatusForbidden, "invalid_signup_skip", "signup recovery cannot be skipped in this session")
 			return
 		}
-		var eligible bool
-		if err := s.ownerRecovery.pool.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region WHERE s.user_id=$1 AND s.region=$2 AND u.status='active' AND s.recovery_policy='email')`, userID, s.ownerRecovery.region).Scan(&eligible); err != nil || !eligible {
+		eligible, err := signupRecoverySkipEligible(r.Context(), s.ownerRecovery.pool, userID, s.ownerRecovery.region)
+		if err != nil || !eligible {
 			s.writeError(w, http.StatusForbidden, "invalid_signup_skip", "verified email recovery setup is required to skip saved codes")
 			return
 		}

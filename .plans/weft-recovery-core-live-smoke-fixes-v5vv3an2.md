@@ -1,7 +1,13 @@
-# Recovery readiness and rollout compatibility
+# Exercise Core recovery through isolated real local wiring
 
-1. Inspect pending contact verification, ordered business eligibility, readiness and owner setup gates.
-2. Clear verification on destination replacement; make explicit false decisions immutable; keep latest ordered owner eligibility separate from readiness and preserve legacy behavior only when no ordered head exists.
-3. Add a fresh-passkey non-owner setup gate requiring a current Cloud-bound decision plus a second passkey or unused saved account recovery code; preserve current membership/session fencing.
-4. Add real PostgreSQL regressions for destination replacement, pending/active factors, non-owner readiness and legacy rollout. Document and test terminal invalidation status.
-5. Regenerate SQL/OpenAPI outputs, run repository and integration tests, review the diff, commit, pull with rebase, push, then complete the Weft task.
+## Scope
+
+- Correct integration fixtures to distinguish an authenticator that was merely used from an activated, opted-in TOTP factor.
+- Require the signup skip guard to verify the exact active, verified primary recovery contact in storage, and test positive and negative paths without promoting recovery or renewal sessions.
+- Run relevant Core and tagged real-local recovery tests with isolated local Postgres/Redis and captured mail, then record HTTP request/status evidence.
+
+## Validation
+
+- Confirm regression tests fail before the production query change.
+- Run focused Go integration tests and the required tagged recovery suite.
+- Keep test inboxes isolated and do not access production.
