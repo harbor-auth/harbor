@@ -213,6 +213,15 @@ func TestGetSignupRecovery_RendersRecoveryStep(t *testing.T) {
 	if !strings.Contains(body, `/recovery/acknowledge`) {
 		t.Error("GET /signup/recovery body does not drive /recovery/acknowledge")
 	}
+	if !strings.Contains(body, `id="skip-button"`) || !strings.Contains(body, "Continue without codes") {
+		t.Error("GET /signup/recovery does not offer a clear way to finish without account recovery codes")
+	}
+	if !strings.Contains(body, `id="create-codes-button"`) || strings.Contains(body, "loadCodes();") {
+		t.Error("GET /signup/recovery must wait for an explicit request before creating codes")
+	}
+	if !strings.Contains(body, "account recovery codes") {
+		t.Error("GET /signup/recovery does not distinguish account recovery codes")
+	}
 	if strings.Contains(body, "user_id") {
 		t.Error("GET /signup/recovery response references a client-supplied user_id")
 	}

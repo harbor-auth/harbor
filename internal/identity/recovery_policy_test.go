@@ -31,7 +31,7 @@ func TestCanRemoveRecoveryAuthenticator(t *testing.T) {
 	}{
 		{"email default", RecoveryPolicyEmail, false, true, true, false, true},
 		{"no active factor", RecoveryPolicyProtected, true, false, false, false, true},
-		{"protected with alternate pair", RecoveryPolicyProtected, true, true, true, true, true},
+		{"protected with one usable saved code and verified email", RecoveryPolicyProtected, true, true, true, true, true},
 		{"protected without saved code", RecoveryPolicyProtected, true, true, true, false, false},
 		{"protected without verified email", RecoveryPolicyProtected, true, true, false, true, false},
 		{"business two-email remains", RecoveryPolicyBusinessTwoEmail, true, true, false, false, true},

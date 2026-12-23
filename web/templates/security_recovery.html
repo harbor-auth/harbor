@@ -75,7 +75,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
   function request(path,body){return fetch(path,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});}
   document.getElementById("add-app").addEventListener("click",async function(){
     this.disabled=true; status.textContent="Starting authenticator setup…";
-    try { var response=await request("/mfa/enroll",{}); if(!response.ok)throw Error(); var data=await response.json(); secret.textContent=data.secret; link.href=data.provisioning_uri; panel.hidden=false; status.textContent="Save the authenticator's separate backup codes somewhere safe."; }
+    try { var response=await request("/mfa/enroll",{}); if(!response.ok)throw Error(); var data=await response.json(); secret.textContent=data.secret; link.href=data.provisioning_uri; panel.hidden=false; status.textContent="Save these MFA fallback codes somewhere safe. They are separate from account recovery codes."; }
     catch(e){status.textContent="We couldn't start authenticator setup. Try again after a fresh sign-in.";this.disabled=false;}
   });
   document.getElementById("confirm-app").addEventListener("click",async function(){

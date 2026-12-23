@@ -27,21 +27,6 @@ UPDATE recovery_codes
 SET used_at = now()
 WHERE recovery_codes.id = $1
   AND recovery_codes.used_at IS NULL
-  -- The final saved account recovery code cannot be exhausted after the
-  -- recovery TOTP has been removed from a protected account.
-  AND NOT EXISTS (
-      SELECT 1 FROM account_security_state s
-      WHERE s.user_id = recovery_codes.user_id
-        AND s.recovery_authenticator_enabled
-        AND s.recovery_policy = 'protected'
-        AND NOT EXISTS (
-            SELECT 1 FROM mfa_factors f
-            WHERE f.user_id = s.user_id AND f.region = s.region
-              AND f.type = 'totp' AND f.used
-        )
-        AND (SELECT count(*) FROM recovery_codes c
-             WHERE c.user_id = s.user_id AND c.used_at IS NULL) <= 1
-  )
 RETURNING *;
 
 -- name: CountUnusedCodes :one
