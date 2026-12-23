@@ -698,6 +698,10 @@ type recoveryAcknowledgeResponse struct {
 	Status string `json:"status"`
 }
 
+type recoveryAcknowledgeRequest struct {
+	Skipped bool `json:"skipped"`
+}
+
 // recoverySessionCaller resolves the userID and BFF session id for the two
 // endpoints that must work under BOTH full and enrollment-only session scope:
 // POST /recovery/codes and POST /recovery/acknowledge. It tries the ordinary
@@ -764,6 +768,31 @@ func (s *Server) PostRecoveryAcknowledge(w http.ResponseWriter, r *http.Request)
 	if userID == "" {
 		s.writeError(w, http.StatusUnauthorized, "unauthorized", "user authentication required")
 		return
+	}
+
+	var req recoveryAcknowledgeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRecoveryBody)).Decode(&req); err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid_request", "malformed JSON request body")
+		return
+	}
+	if req.Skipped {
+		enrollmentUser, enrollmentSession := "", ""
+		if s.enrollmentCallerSource != nil {
+			enrollmentUser = s.enrollmentCallerSource.CallerID(r.Context())
+			if src, ok := s.enrollmentCallerSource.(CallerSessionSource); ok {
+				enrollmentSession = src.SessionID(r.Context())
+			}
+		}
+		signupEnrollment, signupOK := s.enrollmentCallerSource.(SignupEnrollmentSource)
+		if !signupOK || !signupEnrollment.IsSignupEnrollment(r.Context()) || enrollmentUser != userID || enrollmentSession == "" || enrollmentSession != sessionID || s.ownerRecovery == nil || s.ownerRecovery.pool == nil {
+			s.writeError(w, http.StatusForbidden, "invalid_signup_skip", "signup recovery cannot be skipped in this session")
+			return
+		}
+		var eligible bool
+		if err := s.ownerRecovery.pool.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region WHERE s.user_id=$1 AND s.region=$2 AND u.status='active' AND s.recovery_policy='email')`, userID, s.ownerRecovery.region).Scan(&eligible); err != nil || !eligible {
+			s.writeError(w, http.StatusForbidden, "invalid_signup_skip", "verified email recovery setup is required to skip saved codes")
+			return
+		}
 	}
 
 	if s.recoveryRequirementClearer == nil {

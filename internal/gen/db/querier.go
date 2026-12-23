@@ -23,6 +23,7 @@ type Querier interface {
 	// Claim is safe across worker replicas. The worker must acknowledge only after
 	// the mail provider accepts the message; failures release it with backoff.
 	ClaimRecoveryMail(ctx context.Context, arg ClaimRecoveryMailParams) ([]RecoveryMailDelivery, error)
+	ClearStagedRecoverySettingsCodes(ctx context.Context, arg ClearStagedRecoverySettingsCodesParams) (int64, error)
 	// Atomically marks a recovery code as used (only if unused). Returns the
 	// updated row if successful, or no rows if the code was already used.
 	// This is the core fail-closed operation: a code can only be consumed once.
@@ -205,6 +206,9 @@ type Querier interface {
 	// dynamic client de-registration. Cascades to grants via FK.
 	DeleteRelyingParty(ctx context.Context, clientID string) error
 	DrainActiveSigningKey(ctx context.Context, retireAfter pgtype.Timestamptz) error
+	// Confirmed saved codes can satisfy a current non-owner Cloud protection
+	// decision. This deliberately does not enable owner two-email recovery.
+	EnableBusinessProtectionFromRecoveryCodes(ctx context.Context, arg EnableBusinessProtectionFromRecoveryCodesParams) (int64, error)
 	EnableBusinessTwoEmailRecovery(ctx context.Context, arg EnableBusinessTwoEmailRecoveryParams) (int64, error)
 	// Enabling an already-confirmed factor is a recovery policy change. Keep the
 	// business delayed two-email policy intact while making mixed proof paths
@@ -385,6 +389,7 @@ type Querier interface {
 	// Retrieves a signing key by its kid (key identifier). Used for token
 	// verification when the kid is known from the JWT header.
 	GetSigningKeyByKid(ctx context.Context, kid string) (SigningKey, error)
+	GetStagedRecoverySettingsCodes(ctx context.Context, arg GetStagedRecoverySettingsCodesParams) (GetStagedRecoverySettingsCodesRow, error)
 	GetUser(ctx context.Context, id pgtype.UUID) (User, error)
 	IncrementPendingRecoveryContactAttempt(ctx context.Context, arg IncrementPendingRecoveryContactAttemptParams) (int64, error)
 	// Increment retry count and set next attempt time with exponential backoff.
@@ -555,6 +560,7 @@ type Querier interface {
 	// 0016_relay_addresses.up.sql), so deleting a client any user has consented
 	// to, or that has an active relay address, would raise SQLSTATE 23503.
 	SoftDeleteNamespacedClient(ctx context.Context, arg SoftDeleteNamespacedClientParams) error
+	StageRecoverySettingsCodes(ctx context.Context, arg StageRecoverySettingsCodesParams) (int64, error)
 	StoreRecoveryEmailCodeVerifier(ctx context.Context, arg StoreRecoveryEmailCodeVerifierParams) (int64, error)
 	// Bumps last_seen_at on an existing mapping (called on every successful
 	// resolve, not just creation, so the row reflects the subject's most recent

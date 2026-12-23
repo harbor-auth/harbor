@@ -288,6 +288,7 @@ type RecoverySettingsIntent struct {
 	ConsumedAt          pgtype.Timestamptz `json:"consumed_at"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
 	FactorID            pgtype.UUID        `json:"factor_id"`
+	StagedCodes         []byte             `json:"staged_codes"`
 }
 
 type RecoveryTotpStep struct {

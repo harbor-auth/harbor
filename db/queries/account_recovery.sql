@@ -466,3 +466,37 @@ INSERT INTO account_security_state (user_id, region, recovery_policy, policy_ver
 SELECT u.id, u.region, 'email', 1, 1, false FROM users u
 WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region)
 ON CONFLICT(user_id) DO NOTHING;
+
+-- name: StageRecoverySettingsCodes :execrows
+UPDATE recovery_settings_intents
+SET staged_codes = sqlc.arg(staged_codes)::jsonb
+WHERE id = sqlc.arg(id) AND user_id = sqlc.arg(user_id) AND region = sqlc.arg(region)
+  AND session_id = sqlc.arg(session_id) AND consumed_at IS NULL AND expires_at > now();
+
+-- name: GetStagedRecoverySettingsCodes :one
+SELECT staged_codes, change_hash FROM recovery_settings_intents
+WHERE id = sqlc.arg(id) AND user_id = sqlc.arg(user_id) AND region = sqlc.arg(region)
+  AND session_id = sqlc.arg(session_id) AND consumed_at IS NOT NULL AND expires_at > now();
+
+-- name: ClearStagedRecoverySettingsCodes :execrows
+UPDATE recovery_settings_intents SET staged_codes = '[]'::jsonb
+WHERE id = sqlc.arg(id) AND user_id = sqlc.arg(user_id) AND region = sqlc.arg(region)
+  AND session_id = sqlc.arg(session_id) AND consumed_at IS NOT NULL AND expires_at > now();
+
+-- Confirmed saved codes can satisfy a current non-owner Cloud protection
+-- decision. This deliberately does not enable owner two-email recovery.
+-- name: EnableBusinessProtectionFromRecoveryCodes :execrows
+UPDATE account_security_state s SET recovery_policy='protected', business_protected=true
+FROM recovery_settings_intents i
+WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region)
+ AND i.id=sqlc.arg(intent_id) AND i.user_id=s.user_id AND i.region=s.region
+ AND i.session_id=sqlc.arg(session_id) AND i.expires_at>now() AND i.consumed_at IS NOT NULL
+ AND EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
+ AND EXISTS (
+  SELECT 1 FROM business_recovery_eligibility e
+  JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND e.operation='record' AND NOT e.owner_eligible
+   AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version
+   AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND NOT h.owner_eligible AND h.decision_version=e.decision_version))
+ );

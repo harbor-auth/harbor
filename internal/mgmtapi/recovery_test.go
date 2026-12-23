@@ -1267,3 +1267,17 @@ func TestBusinessRecoveryRejectsSingleInboxAndDuplicateMethods(t *testing.T) {
 		}
 	}
 }
+
+func TestPostRecoveryAcknowledge_SkipRequiresVerifiedSignupPolicyAndEnrollmentSession(t *testing.T) {
+	s, clearer, refresher := newAcknowledgeServer()
+	s = s.WithCallerSource(fakeCallerSessionSource{fakeCallerSource: fakeCallerSource{userID: "user-1"}, sessionID: "sess-1"})
+	req := httptest.NewRequest(http.MethodPost, "/recovery/acknowledge", strings.NewReader(`{"skipped":true}`))
+	rec := httptest.NewRecorder()
+	s.PostRecoveryAcknowledge(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status=%d body=%s, want forbidden", rec.Code, rec.Body.String())
+	}
+	if clearer.clearedCount != 0 || refresher.called {
+		t.Fatalf("ineligible skip changed signup state: clearer=%+v refresher=%+v", clearer, refresher)
+	}
+}

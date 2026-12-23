@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/harbor-auth/harbor/internal/clients"
@@ -68,8 +69,10 @@ type DashboardHandler struct {
 	appRevokes     *telemetry.Counter
 	sessionRevokes *telemetry.Counter
 
-	tmpl   *template.Template
-	logger *slog.Logger
+	tmpl              *template.Template
+	logger            *slog.Logger
+	returnToSessions  BFFSessionStore
+	returnToAllowlist []string
 }
 
 // NewDashboardHandler returns a handler ready to serve the privacy dashboard.
@@ -113,6 +116,14 @@ func NewDashboardHandler(
 	}, nil
 }
 
+// WithSignupReturnTo enables a safe Cloud return link on Security pages for
+// sessions that carry a previously validated signup return destination.
+func (h *DashboardHandler) WithSignupReturnTo(sessions BFFSessionStore, allowlist []string) *DashboardHandler {
+	h.returnToSessions = sessions
+	h.returnToAllowlist = append([]string(nil), allowlist...)
+	return h
+}
+
 // Routes registers the dashboard routes on mux behind RequireFullScope.
 // All routes require the BFF session middleware to be active upstream.
 // Mutating POST routes are additionally protected by DashboardCSRF (second
@@ -151,11 +162,21 @@ func (h *DashboardHandler) GetSecurityRecovery(w http.ResponseWriter, r *http.Re
 		return
 	}
 	h.pageViews.Inc(telemetry.Endpoint(telemetry.EndpointDashboard))
-	h.renderTemplate(w, r, "security_recovery.html", nil)
+	data := securityRecoveryPageData{}
+	if h.returnToSessions != nil {
+		if session, err := h.returnToSessions.Get(r.Context(), SessionIDFromContext(r.Context())); err == nil && session.ReturnTo != "" {
+			if safeReturnTo, ok := ValidateReturnTo(session.ReturnTo, h.returnToAllowlist); ok {
+				data.CloudReturnURL = "/signin?" + url.Values{"return_to": {safeReturnTo}}.Encode()
+			}
+		}
+	}
+	h.renderTemplate(w, r, "security_recovery.html", data)
 }
 
 // --- view data types (passed to html/template; all user-supplied strings are
 // rendered via {{.Field}} so html/template applies contextual escaping) ---
+
+type securityRecoveryPageData struct{ CloudReturnURL string }
 
 // dashboardAppsData is the template data for the Connected Apps view.
 type dashboardAppsData struct {

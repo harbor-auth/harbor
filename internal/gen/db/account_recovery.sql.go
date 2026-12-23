@@ -230,6 +230,32 @@ func (q *Queries) ClaimRecoveryMail(ctx context.Context, arg ClaimRecoveryMailPa
 	return items, nil
 }
 
+const clearStagedRecoverySettingsCodes = `-- name: ClearStagedRecoverySettingsCodes :execrows
+UPDATE recovery_settings_intents SET staged_codes = '[]'::jsonb
+WHERE id = $1 AND user_id = $2 AND region = $3
+  AND session_id = $4 AND consumed_at IS NOT NULL AND expires_at > now()
+`
+
+type ClearStagedRecoverySettingsCodesParams struct {
+	ID        pgtype.UUID `json:"id"`
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	SessionID string      `json:"session_id"`
+}
+
+func (q *Queries) ClearStagedRecoverySettingsCodes(ctx context.Context, arg ClearStagedRecoverySettingsCodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, clearStagedRecoverySettingsCodes,
+		arg.ID,
+		arg.UserID,
+		arg.Region,
+		arg.SessionID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const consumeRecoveryEmailCode = `-- name: ConsumeRecoveryEmailCode :execrows
 UPDATE recovery_request_contacts rc SET code_consumed_at=now()
 FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
@@ -508,6 +534,45 @@ type DeletePendingRecoveryContactParams struct {
 
 func (q *Queries) DeletePendingRecoveryContact(ctx context.Context, arg DeletePendingRecoveryContactParams) (int64, error) {
 	result, err := q.db.Exec(ctx, deletePendingRecoveryContact, arg.ID, arg.UserID, arg.Region)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const enableBusinessProtectionFromRecoveryCodes = `-- name: EnableBusinessProtectionFromRecoveryCodes :execrows
+UPDATE account_security_state s SET recovery_policy='protected', business_protected=true
+FROM recovery_settings_intents i
+WHERE s.user_id=$1 AND s.region=$2
+ AND i.id=$3 AND i.user_id=s.user_id AND i.region=s.region
+ AND i.session_id=$4 AND i.expires_at>now() AND i.consumed_at IS NOT NULL
+ AND EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
+ AND EXISTS (
+  SELECT 1 FROM business_recovery_eligibility e
+  JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND e.operation='record' AND NOT e.owner_eligible
+   AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version
+   AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND NOT h.owner_eligible AND h.decision_version=e.decision_version))
+ )
+`
+
+type EnableBusinessProtectionFromRecoveryCodesParams struct {
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	IntentID  pgtype.UUID `json:"intent_id"`
+	SessionID string      `json:"session_id"`
+}
+
+// Confirmed saved codes can satisfy a current non-owner Cloud protection
+// decision. This deliberately does not enable owner two-email recovery.
+func (q *Queries) EnableBusinessProtectionFromRecoveryCodes(ctx context.Context, arg EnableBusinessProtectionFromRecoveryCodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, enableBusinessProtectionFromRecoveryCodes,
+		arg.UserID,
+		arg.Region,
+		arg.IntentID,
+		arg.SessionID,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -942,6 +1007,36 @@ func (q *Queries) GetRecoveryRequestForCodeMail(ctx context.Context, arg GetReco
 	return i, err
 }
 
+const getStagedRecoverySettingsCodes = `-- name: GetStagedRecoverySettingsCodes :one
+SELECT staged_codes, change_hash FROM recovery_settings_intents
+WHERE id = $1 AND user_id = $2 AND region = $3
+  AND session_id = $4 AND consumed_at IS NOT NULL AND expires_at > now()
+`
+
+type GetStagedRecoverySettingsCodesParams struct {
+	ID        pgtype.UUID `json:"id"`
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	SessionID string      `json:"session_id"`
+}
+
+type GetStagedRecoverySettingsCodesRow struct {
+	StagedCodes []byte `json:"staged_codes"`
+	ChangeHash  []byte `json:"change_hash"`
+}
+
+func (q *Queries) GetStagedRecoverySettingsCodes(ctx context.Context, arg GetStagedRecoverySettingsCodesParams) (GetStagedRecoverySettingsCodesRow, error) {
+	row := q.db.QueryRow(ctx, getStagedRecoverySettingsCodes,
+		arg.ID,
+		arg.UserID,
+		arg.Region,
+		arg.SessionID,
+	)
+	var i GetStagedRecoverySettingsCodesRow
+	err := row.Scan(&i.StagedCodes, &i.ChangeHash)
+	return i, err
+}
+
 const incrementPendingRecoveryContactAttempt = `-- name: IncrementPendingRecoveryContactAttempt :execrows
 UPDATE pending_recovery_contacts p SET attempts=attempts+1
 FROM users u WHERE p.id=$1 AND p.user_id=$2 AND p.region=$3
@@ -1183,7 +1278,7 @@ func (q *Queries) LockRecoveryRequest(ctx context.Context, arg LockRecoveryReque
 }
 
 const lockRecoverySettingsIntent = `-- name: LockRecoverySettingsIntent :one
-SELECT i.id, i.user_id, i.region, i.session_id, i.webauthn_session_hash, i.pending_contact_id, i.change_hash, i.owner_eligible, i.expires_at, i.consumed_at, i.created_at, i.factor_id FROM recovery_settings_intents i JOIN users u ON u.id=i.user_id AND u.region=i.region
+SELECT i.id, i.user_id, i.region, i.session_id, i.webauthn_session_hash, i.pending_contact_id, i.change_hash, i.owner_eligible, i.expires_at, i.consumed_at, i.created_at, i.factor_id, i.staged_codes FROM recovery_settings_intents i JOIN users u ON u.id=i.user_id AND u.region=i.region
 WHERE i.id=$1 AND i.user_id=$2 AND i.region=$3
  AND i.session_id=$4 AND i.expires_at>now() AND i.consumed_at IS NULL FOR UPDATE OF i
 `
@@ -1216,6 +1311,7 @@ func (q *Queries) LockRecoverySettingsIntent(ctx context.Context, arg LockRecove
 		&i.ConsumedAt,
 		&i.CreatedAt,
 		&i.FactorID,
+		&i.StagedCodes,
 	)
 	return i, err
 }
@@ -1549,6 +1645,35 @@ type SetRecoveryMailPayloadParams struct {
 
 func (q *Queries) SetRecoveryMailPayload(ctx context.Context, arg SetRecoveryMailPayloadParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setRecoveryMailPayload, arg.PayloadEncrypted, arg.ID, arg.Region)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const stageRecoverySettingsCodes = `-- name: StageRecoverySettingsCodes :execrows
+UPDATE recovery_settings_intents
+SET staged_codes = $1::jsonb
+WHERE id = $2 AND user_id = $3 AND region = $4
+  AND session_id = $5 AND consumed_at IS NULL AND expires_at > now()
+`
+
+type StageRecoverySettingsCodesParams struct {
+	StagedCodes []byte      `json:"staged_codes"`
+	ID          pgtype.UUID `json:"id"`
+	UserID      pgtype.UUID `json:"user_id"`
+	Region      string      `json:"region"`
+	SessionID   string      `json:"session_id"`
+}
+
+func (q *Queries) StageRecoverySettingsCodes(ctx context.Context, arg StageRecoverySettingsCodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, stageRecoverySettingsCodes,
+		arg.StagedCodes,
+		arg.ID,
+		arg.UserID,
+		arg.Region,
+		arg.SessionID,
+	)
 	if err != nil {
 		return 0, err
 	}

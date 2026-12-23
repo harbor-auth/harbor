@@ -186,7 +186,7 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	fixtureOrigin := fmt.Sprintf("https://localhost:%d", fixtureListener.Addr().(*net.TCPAddr).Port)
 	redisSession := bff.NewRedisBFFSessionStore(rc, 5*time.Minute)
 	sessionID := "owner-browser-" + uuid.NewString()
-	if err = redisSession.Create(ctx, bff.BFFSessionRecord{RequestID: sessionID, UserID: enrolled.UserID, SessionScope: bff.SessionScopeFull, ExpiresAt: time.Now().Add(5 * time.Minute)}); err != nil {
+	if err = redisSession.Create(ctx, bff.BFFSessionRecord{RequestID: sessionID, UserID: enrolled.UserID, SessionScope: bff.SessionScopeFull, ReturnTo: "https://cloud.example/portal/start", ExpiresAt: time.Now().Add(5 * time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
 	versionStore := clients.NewDBAccountSessionVersions(q)
@@ -228,7 +228,7 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	api.Routes(mux)
-	dash.Routes(mux)
+	dash.WithSignupReturnTo(redisSession, []string{"cloud.example"}).Routes(mux)
 	mailCapture := &browserRecoveryMailCapture{}
 	consentRequestID := uuid.New()
 	consentCookieHash := bytes.Repeat([]byte{7}, 32)
@@ -347,6 +347,13 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	if !state.RecoveryAuthenticatorEnabled {
 		t.Fatal("authenticator recovery was not enabled by the fresh passkey ceremony")
 	}
+	var usableCodes int
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM recovery_codes WHERE user_id=$1 AND used_at IS NULL`, uid).Scan(&usableCodes); err != nil {
+		t.Fatal(err)
+	}
+	if usableCodes != 9 {
+		t.Fatalf("confirmed code rotation left %d usable codes, want 9 after consuming one confirmation code", usableCodes)
+	}
 	newVersion, err := versionStore.CurrentSessionVersion(ctx, enrolled.UserID, "EU")
 	if err != nil {
 		t.Fatal(err)
@@ -359,6 +366,38 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	}
 	if ready, e := versionStore.BusinessRecoveryReady(ctx, "fixture-after", clientID, "EU"); e != nil || !ready {
 		t.Fatalf("new login readiness: %v %v", ready, e)
+	}
+	// Exercise the explicit non-owner Cloud binding predicate independently of
+	// the owner two-email journey above. Confirmed codes can establish protected
+	// readiness without changing the owner-only policy.
+	if _, err = pool.Exec(ctx, `UPDATE account_security_state SET recovery_policy='email', business_protected=false WHERE user_id=$1 AND region='EU'`, uid); err != nil {
+		t.Fatal(err)
+	}
+	current, err := q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: uid, Region: "EU"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `DELETE FROM business_recovery_decision_heads WHERE user_id=$1 AND region='EU' AND client_id=$2`, uid, clientID); err != nil {
+		t.Fatal(err)
+	}
+	nonOwnerToken := "fixture-non-owner"
+	if _, err = pool.Exec(ctx, `INSERT INTO account_token_bindings(token_id,user_id,region,client_id,session_version,expires_at) VALUES($1,$2,'EU',$3,$4,now()+interval '1 hour')`, nonOwnerToken, uid, clientID, current.SessionVersion); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO business_recovery_eligibility(user_id,region,client_id,token_id,owner_eligible,expires_at) VALUES($1,'EU',$2,$3,false,now()+interval '1 hour')`, uid, clientID, nonOwnerToken); err != nil {
+		t.Fatal(err)
+	}
+	intentID := uuid.New()
+	if _, err = pool.Exec(ctx, `INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,change_hash,owner_eligible,expires_at,consumed_at) VALUES($1,$2,'EU','fixture-session',$3,$4,false,now()+interval '5 minutes',now())`, intentID, uid, bytes.Repeat([]byte{7}, 32), []byte("confirmed-codes")); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := q.EnableBusinessProtectionFromRecoveryCodes(ctx, db.EnableBusinessProtectionFromRecoveryCodesParams{UserID: uid, Region: "EU", IntentID: pgtype.UUID{Bytes: intentID, Valid: true}, SessionID: "fixture-session"})
+	if err != nil || rows != 1 {
+		t.Fatalf("confirmed code non-owner activation: rows=%d err=%v", rows, err)
+	}
+	protected, err := q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: uid, Region: "EU"})
+	if err != nil || !protected.BusinessProtected || protected.RecoveryPolicy != "protected" {
+		t.Fatalf("non-owner readiness policy: %+v %v", protected, err)
 	}
 }
 

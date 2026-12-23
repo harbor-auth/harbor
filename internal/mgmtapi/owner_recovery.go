@@ -521,31 +521,24 @@ func (s *Server) PostOwnerRecoveryAssertionFinish(w http.ResponseWriter, r *http
 			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
 			return
 		}
-		if err = q.DeleteRecoveryCodesByUser(r.Context(), uidDB); err != nil {
-			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
-			return
+		type stagedCode struct {
+			Hash []byte `json:"hash"`
+			Salt []byte `json:"salt"`
 		}
-		createdAt := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
-		params := make([]db.InsertRecoveryCodesParams, 0, len(codes))
+		staged := make([]stagedCode, 0, len(codes))
 		plaintext := make([]string, 0, len(codes))
 		for _, code := range codes {
-			params = append(params, db.InsertRecoveryCodesParams{
-				ID: pgtype.UUID{Bytes: uuid.New(), Valid: true}, UserID: uidDB,
-				CodeHash: code.Hash, Salt: code.Salt, CreatedAt: createdAt,
-			})
+			staged = append(staged, stagedCode{Hash: code.Hash, Salt: code.Salt})
 			plaintext = append(plaintext, code.Plaintext)
 		}
-		if _, err = q.InsertRecoveryCodes(r.Context(), params); err != nil {
+		stagedJSON, marshalErr := json.Marshal(staged)
+		if marshalErr != nil {
 			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
 			return
 		}
-		rows, err = q.AdvanceRecoveryCodesVersion(r.Context(), db.AdvanceRecoveryCodesVersionParams{UserID: uidDB, Region: s.ownerRecovery.region})
+		rows, err = q.StageRecoverySettingsCodes(r.Context(), db.StageRecoverySettingsCodesParams{ID: intentDB, UserID: uidDB, Region: s.ownerRecovery.region, SessionID: sessionID, StagedCodes: stagedJSON})
 		if err != nil || rows != 1 {
-			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
-			return
-		}
-		if _, err = q.CancelPendingRecoveryForSettings(r.Context(), db.CancelPendingRecoveryForSettingsParams{UserID: uidDB, Region: s.ownerRecovery.region}); err != nil {
-			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+			s.writeError(w, http.StatusConflict, "recovery_settings_conflict", "passkey assertion expired or used")
 			return
 		}
 		rows, err = q.ConsumeRecoverySettingsIntent(r.Context(), db.ConsumeRecoverySettingsIntentParams{ID: intentDB, UserID: uidDB, Region: s.ownerRecovery.region, SessionID: sessionID})
@@ -669,4 +662,109 @@ func ownerRecoveryCodeVerifier(key []byte, region, id, code string) []byte {
 	h := hmac.New(sha256.New, key)
 	_, _ = h.Write([]byte("harbor-owner-recovery-code-v1\x00" + region + "\x00" + id + "\x00" + code))
 	return h.Sum(nil)
+}
+
+type recoveryCodesConfirmRequest struct {
+	IntentID string `json:"intent_id"`
+	Code     string `json:"code"`
+}
+
+// PostRecoveryCodesConfirm consumes one code from the displayed set before
+// activating its remaining salted hashes and retiring the previous set.
+func (s *Server) PostRecoveryCodesConfirm(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.ownerSettingsMutation(w, r) {
+		return
+	}
+	uid, sessionID, ok := s.ownerCaller(w, r)
+	if !ok {
+		return
+	}
+	var req recoveryCodesConfirmRequest
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&req) != nil || strings.TrimSpace(req.Code) == "" {
+		s.writeError(w, http.StatusBadRequest, "invalid_request", "enter one of your new account recovery codes")
+		return
+	}
+	intentID, err := uuid.Parse(req.IntentID)
+	if err != nil {
+		s.writeError(w, http.StatusConflict, "recovery_settings_conflict", "recovery code confirmation expired; start again")
+		return
+	}
+	tx, err := s.ownerRecovery.pool.Begin(r.Context())
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+		return
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(r.Context())) }()
+	q := db.New(tx)
+	uidDB := pgtype.UUID{Bytes: uid, Valid: true}
+	if _, err = q.LockRecoveryAccount(r.Context(), db.LockRecoveryAccountParams{UserID: uidDB, Region: s.ownerRecovery.region}); err != nil {
+		s.writeError(w, http.StatusConflict, "recovery_settings_conflict", "recovery settings changed")
+		return
+	}
+	intent, err := q.GetStagedRecoverySettingsCodes(r.Context(), db.GetStagedRecoverySettingsCodesParams{ID: pgtype.UUID{Bytes: intentID, Valid: true}, UserID: uidDB, Region: s.ownerRecovery.region, SessionID: sessionID})
+	expectedVersion, parseErr := strconv.ParseInt(strings.TrimPrefix(string(intent.ChangeHash), recoveryCodesChangeBinding+":"), 10, 64)
+	state, stateErr := q.GetAccountSecurityState(r.Context(), db.GetAccountSecurityStateParams{UserID: uidDB, Region: s.ownerRecovery.region})
+	if err != nil || parseErr != nil || !strings.HasPrefix(string(intent.ChangeHash), recoveryCodesChangeBinding+":") || stateErr != nil || state.PolicyVersion != expectedVersion {
+		s.writeError(w, http.StatusConflict, "recovery_settings_conflict", "recovery code confirmation expired; start again")
+		return
+	}
+	var staged []struct {
+		Hash []byte `json:"hash"`
+		Salt []byte `json:"salt"`
+	}
+	if json.Unmarshal(intent.StagedCodes, &staged) != nil || len(staged) < 2 {
+		s.writeError(w, http.StatusConflict, "recovery_settings_conflict", "recovery code confirmation expired; start again")
+		return
+	}
+	matched := -1
+	for i, item := range staged {
+		if identity.VerifyCode(req.Code, item.Hash, item.Salt) {
+			matched = i
+			break
+		}
+	}
+	if matched < 0 {
+		s.writeError(w, http.StatusUnprocessableEntity, "invalid_recovery_code", "that code does not match the new set; your current codes still work")
+		return
+	}
+	if err = q.DeleteRecoveryCodesByUser(r.Context(), uidDB); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+		return
+	}
+	createdAt := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
+	params := make([]db.InsertRecoveryCodesParams, 0, len(staged)-1)
+	for i, item := range staged {
+		if i == matched {
+			continue
+		}
+		params = append(params, db.InsertRecoveryCodesParams{ID: pgtype.UUID{Bytes: uuid.New(), Valid: true}, UserID: uidDB, CodeHash: item.Hash, Salt: item.Salt, CreatedAt: createdAt})
+	}
+	if _, err = q.InsertRecoveryCodes(r.Context(), params); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+		return
+	}
+	if _, err = q.EnableBusinessProtectionFromRecoveryCodes(r.Context(), db.EnableBusinessProtectionFromRecoveryCodesParams{UserID: uidDB, Region: s.ownerRecovery.region, IntentID: pgtype.UUID{Bytes: intentID, Valid: true}, SessionID: sessionID}); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
+		return
+	}
+	rows, err := q.AdvanceRecoveryCodesVersion(r.Context(), db.AdvanceRecoveryCodesVersionParams{UserID: uidDB, Region: s.ownerRecovery.region})
+	if err != nil || rows != 1 {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+		return
+	}
+	if _, err = q.CancelPendingRecoveryForSettings(r.Context(), db.CancelPendingRecoveryForSettingsParams{UserID: uidDB, Region: s.ownerRecovery.region}); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+		return
+	}
+	rows, err = q.ClearStagedRecoverySettingsCodes(r.Context(), db.ClearStagedRecoverySettingsCodesParams{ID: pgtype.UUID{Bytes: intentID, Valid: true}, UserID: uidDB, Region: s.ownerRecovery.region, SessionID: sessionID})
+	if err != nil || rows != 1 {
+		s.writeError(w, http.StatusConflict, "recovery_settings_conflict", "recovery code confirmation expired; start again")
+		return
+	}
+	if err = tx.Commit(r.Context()); err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]string{"status": "complete"})
 }

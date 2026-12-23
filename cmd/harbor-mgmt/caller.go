@@ -206,6 +206,10 @@ func (bffEnrollmentCallerAdapter) IsRecoveryEnrollment(ctx context.Context) bool
 	return bff.RecoveryEnrollmentFromContext(ctx)
 }
 
+func (bffEnrollmentCallerAdapter) IsSignupEnrollment(ctx context.Context) bool {
+	return bff.SessionScopeFromContext(ctx) == bff.SessionScopeEnrollmentOnly && !bff.RecoveryEnrollmentFromContext(ctx)
+}
+
 // postRegistrationHandoffTTL bounds the enrollment-only session issued right
 // after first-passkey registration. It matches the lost-device recovery
 // ceremony's own window (PostRecoveryComplete's recoveryCeremonyTTL) since
