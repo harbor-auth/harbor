@@ -27,7 +27,7 @@ global:
   image:
     registry: ghcr.io/harbor-auth/harbor
     pullPolicy: IfNotPresent
-    sourceRevision: eff0fc80ea4cad07acef28a34b00449bf406974f
+    sourceRevision: 77744265459029b5bec0392155ce1ed50150e70b
   redisTLS:
     secretName: harbor-redis-tls
   serviceTLS:
@@ -43,7 +43,7 @@ region: EU
 hot:
   signingAlgorithm: ML-DSA-44
   image:
-    digest: sha256:913244e3df74582385ecbf83e5f08e32b41fc7e10e1ae4bda9f87ec24e1756f8
+    digest: sha256:277f46f6386ed5ab4a7a01199786e47d468ed5aba518c23fe103b999667cb09d
   # Single node — one replica. HPA/PDB are meaningless here and are disabled.
   replicaCount: 1
   issuer: https://auth.harborauth.com
@@ -95,7 +95,7 @@ mgmt:
   registrationBaseURL: https://auth.harborauth.com
   cloudRecoveryReturnURL: https://portal.harborauth.com/login
   image:
-    digest: sha256:0cfb6d4e77fdf2b8e8c75fb7e42291463955623f4615c71c0b354370ab602c27
+    digest: sha256:d31f5227d796db00e02f17331ca8ae1c2c15d9c7d468f9ed49ae3682340b1ba3
   replicaCount: 1
   webauthn:
     rpId: auth.harborauth.com
@@ -151,7 +151,7 @@ migrate:
   secrets:
     existingSecret: harbor-migrate-secrets
   image:
-    digest: sha256:922941e86026c50862bfabf99726db1cfb72c5d3258955a44ec0cd461043f25a
+    digest: sha256:6cf597e08c855706f0034ba4fa7ce097b4b2169413a3a4639a4433f3069b4d46
 # The harbor namespace already exists (created by the initial install); ArgoCD
 # manages resources inside it but must not try to re-create it.
 namespace:
@@ -163,7 +163,6 @@ userDEK:
   legacyReadEnabled: false
   writeExternalEnabled: true
   mgmtRole: harbor-mgmt
-
 regionalRecovery:
   enabled: true
   businessClientID: harbor-cloud-portal
