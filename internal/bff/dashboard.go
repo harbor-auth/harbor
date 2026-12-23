@@ -161,7 +161,14 @@ func (h *DashboardHandler) Routes(mux *http.ServeMux) {
 	// Canonical route used by Core and Cloud when directing an authenticated
 	// user to recovery settings. Keep the dashboard path as a backwards
 	// compatible alias for existing navigation.
-	mux.Handle("GET /security/recovery", read(http.HandlerFunc(h.GetSecurityRecovery)))
+	recoverySettings := read(http.HandlerFunc(h.GetSecurityRecovery))
+	mux.HandleFunc("GET /security/recovery", func(w http.ResponseWriter, r *http.Request) {
+		if UserIDFromContext(r.Context()) == "" {
+			http.Redirect(w, r, "/signin?return_to=%2Fsecurity%2Frecovery", http.StatusSeeOther)
+			return
+		}
+		recoverySettings.ServeHTTP(w, r)
+	})
 	mux.Handle("POST /dashboard/sessions/{session_id}/revoke", mutating(http.HandlerFunc(h.PostRevokeSession)))
 	mux.Handle("POST /dashboard/credentials/{credential_id}/revoke", mutating(http.HandlerFunc(h.PostRevokeCredential)))
 	mux.Handle("GET /dashboard/relay", read(http.HandlerFunc(h.GetRelayToggles)))
