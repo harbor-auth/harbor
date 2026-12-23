@@ -278,6 +278,9 @@ type Querier interface {
 	// The partial unique index idx_signing_keys_one_active guarantees at most one.
 	GetActiveSigningKey(ctx context.Context) (SigningKey, error)
 	GetBYODomainByName(ctx context.Context, arg GetBYODomainByNameParams) (ByoDomain, error)
+	// A passkey login binds the session to a version only if that passkey still
+	// belongs to the account in the same database snapshot.
+	GetBrowserAccountSessionVersion(ctx context.Context, arg GetBrowserAccountSessionVersionParams) (int64, error)
 	GetBusinessRecoveryReady(ctx context.Context, arg GetBusinessRecoveryReadyParams) (bool, error)
 	// Returns the namespace row regardless of deleted_at — the caller decides
 	// whether a soft-deleted row should be treated as not-found (mirrors the

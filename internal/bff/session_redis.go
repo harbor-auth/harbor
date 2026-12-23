@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/harbor-auth/harbor/internal/oidc"
@@ -20,6 +21,32 @@ var _ BFFSessionStore = (*RedisBFFSessionStore)(nil)
 type RedisBFFSessionStore struct {
 	client     *redis.Client
 	sessionTTL time.Duration
+	versions   AccountVersionReader
+}
+
+type AccountVersionReader func(ctx context.Context, userID string, credentialID []byte) (int64, error)
+
+type passkeyAccountVersionKey struct{}
+
+// WithAccountVersions fences authenticated browser sessions against account
+// recovery and security changes.
+func (s *RedisBFFSessionStore) WithAccountVersions(reader AccountVersionReader) *RedisBFFSessionStore {
+	s.versions = reader
+	return s
+}
+
+func (s *RedisBFFSessionStore) accountVersion(ctx context.Context, userID string) (string, error) {
+	if s.versions == nil || userID == "" {
+		return "", nil
+	}
+	if v, ok := ctx.Value(passkeyAccountVersionKey{}).(int64); ok {
+		return strconv.FormatInt(v, 10), nil
+	}
+	v, err := s.versions(ctx, userID, nil)
+	if err != nil {
+		return "", fmt.Errorf("read browser session version: %w", err)
+	}
+	return strconv.FormatInt(v, 10), nil
 }
 
 // NewRedisBFFSessionStore creates a Redis-backed BFF session store.
@@ -40,6 +67,11 @@ func sessionKey(requestID string) string {
 // if not exists) and EX (expiration). Returns an error if a session with the
 // same RequestID already exists.
 func (s *RedisBFFSessionStore) Create(ctx context.Context, record BFFSessionRecord) error {
+	version, err := s.accountVersion(ctx, record.UserID)
+	if err != nil {
+		return err
+	}
+	record.AccountVersion = version
 	data, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("marshal bff session: %w", err)
@@ -80,6 +112,15 @@ func (s *RedisBFFSessionStore) Get(ctx context.Context, requestID string) (BFFSe
 		_ = s.client.Del(ctx, sessionKey(requestID)).Err() //nolint:errcheck // best-effort cleanup; key expires via Redis TTL anyway
 		return BFFSessionRecord{}, ErrBFFSessionExpired
 	}
+	if s.versions != nil && record.UserID != "" {
+		version, err := s.versions(ctx, record.UserID, nil)
+		if err != nil {
+			return BFFSessionRecord{}, fmt.Errorf("check browser session version: %w", err)
+		}
+		if record.AccountVersion != strconv.FormatInt(version, 10) {
+			return BFFSessionRecord{}, ErrBFFSessionExpired
+		}
+	}
 
 	return record, nil
 }
@@ -91,6 +132,7 @@ func (s *RedisBFFSessionStore) Get(ctx context.Context, requestID string) (BFFSe
 //
 // KEYS[1] = session key
 // ARGV[1] = userID to set
+// ARGV[2] = account version
 var setUserScript = redis.NewScript(`
 local data = redis.call('GET', KEYS[1])
 if not data then
@@ -102,6 +144,9 @@ if ttl <= 0 then
     return 0
 end
 local record = cjson.decode(data)
+if record.UserID ~= ARGV[1] then
+    record.AccountVersion = ARGV[2]
+end
 record.UserID = ARGV[1]
 redis.call('SET', KEYS[1], cjson.encode(record), 'EX', ttl)
 return 1
@@ -117,6 +162,7 @@ return 1
 // ARGV[1] = userID to set
 // ARGV[2] = recoveryRequired ("true" or "false")
 // ARGV[3] = sessionScope ("full" or "enrollment_only")
+// ARGV[4] = account version
 var setUserWithRecoveryScript = redis.NewScript(`
 local data = redis.call('GET', KEYS[1])
 if not data then
@@ -128,6 +174,9 @@ if ttl <= 0 then
     return 0
 end
 local record = cjson.decode(data)
+if record.UserID ~= ARGV[1] then
+    record.AccountVersion = ARGV[4]
+end
 record.UserID = ARGV[1]
 record.RecoveryRequired = (ARGV[2] == "true")
 record.SessionScope = ARGV[3]
@@ -210,9 +259,14 @@ return 1
 // SetUser implements BFFSessionStore. It atomically updates the UserID field of
 // an existing session using a Lua script to preserve the remaining TTL.
 func (s *RedisBFFSessionStore) SetUser(ctx context.Context, requestID string, userID string) error {
+	version, err := s.accountVersion(ctx, userID)
+	if err != nil {
+		return err
+	}
 	result, err := setUserScript.Run(ctx, s.client,
 		[]string{sessionKey(requestID)},
 		userID,
+		version,
 	).Int()
 	if err != nil {
 		return fmt.Errorf("redis setuser script: %w", err)
@@ -227,6 +281,10 @@ func (s *RedisBFFSessionStore) SetUser(ctx context.Context, requestID string, us
 // SetUserWithRecoveryStatus implements BFFSessionStore. It atomically updates
 // the UserID, RecoveryRequired, and SessionScope fields using a Lua script.
 func (s *RedisBFFSessionStore) SetUserWithRecoveryStatus(ctx context.Context, requestID, userID string, recoveryRequired bool) error {
+	version, err := s.accountVersion(ctx, userID)
+	if err != nil {
+		return err
+	}
 	recoveryStr := "false"
 	scope := string(SessionScopeFull)
 	if recoveryRequired {
@@ -239,6 +297,7 @@ func (s *RedisBFFSessionStore) SetUserWithRecoveryStatus(ctx context.Context, re
 		userID,
 		recoveryStr,
 		scope,
+		version,
 	).Int()
 	if err != nil {
 		return fmt.Errorf("redis setuser-recovery script: %w", err)

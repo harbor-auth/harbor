@@ -19,6 +19,42 @@ func newTestRedisStore(t *testing.T) (*RedisBFFSessionStore, *miniredis.Miniredi
 	return NewRedisBFFSessionStore(client, 5*time.Minute), mr
 }
 
+func TestRedisBFFSessionStoreRejectsStaleAccountVersion(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newTestRedisStore(t)
+	expiry := time.Now().Add(4 * time.Minute)
+	if err := store.Create(ctx, BFFSessionRecord{RequestID: "legacy", UserID: "account", ExpiresAt: expiry}); err != nil {
+		t.Fatal(err)
+	}
+	version := int64(1)
+	store.WithAccountVersions(func(context.Context, string, []byte) (int64, error) { return version, nil })
+	if _, err := store.Get(ctx, "legacy"); !errors.Is(err, ErrBFFSessionExpired) {
+		t.Fatalf("legacy browser session should require fresh sign-in: %v", err)
+	}
+	if err := store.Create(ctx, BFFSessionRecord{RequestID: "before", ExpiresAt: expiry}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUserWithRecoveryStatus(ctx, "before", "account", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(ctx, "before"); err != nil {
+		t.Fatal(err)
+	}
+	version++
+	if err := store.SetUserWithRecoveryStatus(ctx, "before", "account", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(ctx, "before"); !errors.Is(err, ErrBFFSessionExpired) {
+		t.Fatalf("scope refresh must not revive an older browser session: %v", err)
+	}
+	if err := store.Create(ctx, BFFSessionRecord{RequestID: "after", UserID: "account", ExpiresAt: expiry}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(ctx, "after"); err != nil {
+		t.Fatalf("new browser session must remain usable: %v", err)
+	}
+}
+
 func TestRedisBFFSessionStore_CreateAndGet(t *testing.T) {
 	store, _ := newTestRedisStore(t)
 	ctx := context.Background()

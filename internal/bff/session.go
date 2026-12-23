@@ -77,6 +77,9 @@ type BFFSessionRecord struct {
 	// user authenticates.
 	UserID string
 
+	// AccountVersion is the regional session version bound to this login.
+	AccountVersion string
+
 	// SessionScope defines what operations are allowed for this session.
 	// Users with recovery_required=true get SessionScopeEnrollmentOnly.
 	// Defaults to SessionScopeFull for normal sessions.

@@ -182,7 +182,8 @@ func runWithGraphObserver(ctx context.Context, logger *slog.Logger, observe func
 	if err != nil {
 		return err
 	}
-	apiCfg.BFFSessions = newBFFSessionStore(redisClient, bffCfg.SessionTTL, logger)
+	browserVersions := clients.NewDBAccountSessionVersions(gendb.New(pool))
+	apiCfg.BFFSessions = newBFFSessionStore(redisClient, bffCfg.SessionTTL, logger).WithAccountVersions(browserVersions.BrowserSessionVersion)
 	graph.implementations["bff_sessions"] = fmt.Sprintf("%T", apiCfg.BFFSessions)
 	apiCfg.LoginURL = bffCfg.LoginURL
 	apiCfg.BFFSessionTTL = bffCfg.SessionTTL
@@ -462,7 +463,7 @@ func buildBFFDepsFromPool(pool *pgxpool.Pool, logger *slog.Logger) (bffDeps, err
 // "bff_session:" Redis namespace with harbor-mgmt's writer so a login completed
 // on the cold path is visible here (docs/plans/bff-session-middleware.md).
 // Redis-backed for multi-replica safety.
-func newBFFSessionStore(redisClient *redis.Client, ttl time.Duration, _ *slog.Logger) bff.BFFSessionStore {
+func newBFFSessionStore(redisClient *redis.Client, ttl time.Duration, _ *slog.Logger) *bff.RedisBFFSessionStore {
 	return bff.NewRedisBFFSessionStore(redisClient, ttl)
 }
 

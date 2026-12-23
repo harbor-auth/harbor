@@ -15,6 +15,7 @@ import (
 type accountSessionVersionQuerier interface {
 	EnsureAccountSecurityState(context.Context, db.EnsureAccountSecurityStateParams) error
 	GetAccountSessionVersion(context.Context, db.GetAccountSessionVersionParams) (int64, error)
+	GetBrowserAccountSessionVersion(context.Context, db.GetBrowserAccountSessionVersionParams) (int64, error)
 	BindAccountToken(context.Context, db.BindAccountTokenParams) (int64, error)
 	GetCurrentAccountTokenBinding(context.Context, db.GetCurrentAccountTokenBindingParams) (db.GetCurrentAccountTokenBindingRow, error)
 	GetBusinessRecoveryReady(context.Context, db.GetBusinessRecoveryReadyParams) (bool, error)
@@ -52,6 +53,18 @@ func (s *DBAccountSessionVersions) CurrentSessionVersion(ctx context.Context, us
 		return 0, fmt.Errorf("account session version: read regional state: %w", err)
 	}
 	return v, nil
+}
+
+// BrowserSessionVersion reads the active account version. A supplied
+// credential ID also proves that the passkey still belongs to the account.
+func (s *DBAccountSessionVersions) BrowserSessionVersion(ctx context.Context, userID string, credentialID []byte) (int64, error) {
+	var id pgtype.UUID
+	if err := id.Scan(userID); err != nil {
+		return 0, fmt.Errorf("browser session version: invalid user id: %w", err)
+	}
+	return s.q.GetBrowserAccountSessionVersion(ctx, db.GetBrowserAccountSessionVersionParams{
+		UserID: id, CredentialID: credentialID,
+	})
 }
 
 func (s *DBAccountSessionVersions) BindAccessToken(ctx context.Context, tokenID, userID, region, clientID string, version int64, expiresAt time.Time) error {

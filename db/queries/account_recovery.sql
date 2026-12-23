@@ -453,6 +453,17 @@ SELECT COALESCE((SELECT s.session_version FROM account_security_state s
 FROM users u
 WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active';
 
+-- name: GetBrowserAccountSessionVersion :one
+-- A passkey login binds the session to a version only if that passkey still
+-- belongs to the account in the same database snapshot.
+SELECT COALESCE(s.session_version, 1)::bigint
+FROM users u LEFT JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
+WHERE u.id=sqlc.arg(user_id) AND u.status='active'
+ AND (sqlc.narg(credential_id)::bytea IS NULL OR EXISTS (
+ SELECT 1 FROM credentials c WHERE c.user_id=u.id AND c.region=u.region
+ AND c.type='passkey' AND c.webauthn_cred_id=sqlc.narg(credential_id)::bytea
+ ));
+
 -- name: GetBusinessRecoveryReady :one
 SELECT EXISTS (
  SELECT 1 FROM business_recovery_eligibility e

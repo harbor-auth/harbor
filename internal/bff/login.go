@@ -79,6 +79,7 @@ type LoginHandler struct {
 	webauthn             WebAuthnService
 	userResolver         UserResolver
 	authorizeCompleteURL string
+	accountVersions      AccountVersionReader
 }
 
 // NewLoginHandler creates a handler for the /login endpoint.
@@ -92,6 +93,13 @@ func NewLoginHandler(sessions BFFSessionStore, webauthn WebAuthnService, resolve
 		userResolver:         resolver,
 		authorizeCompleteURL: authorizeCompleteURL,
 	}
+}
+
+// WithAccountVersions binds a verified passkey to the current account version
+// without reviving a credential retired during assertion verification.
+func (h *LoginHandler) WithAccountVersions(reader AccountVersionReader) *LoginHandler {
+	h.accountVersions = reader
+	return h
 }
 
 // BeginLogin handles GET/POST /login?request_id=<id>.
@@ -321,6 +329,18 @@ func (h *LoginHandler) FinishLoginWithParsedData(w http.ResponseWriter, r *http.
 		// Don't leak details — collapse to generic error
 		writeLoginError(w, http.StatusUnauthorized, "authentication_failed", "passkey verification failed")
 		return
+	}
+	if h.accountVersions != nil {
+		if len(parsedResponse.RawID) == 0 {
+			writeLoginError(w, http.StatusUnauthorized, "authentication_failed", "passkey verification failed")
+			return
+		}
+		version, err := h.accountVersions(r.Context(), userID, parsedResponse.RawID)
+		if err != nil {
+			writeLoginError(w, http.StatusUnauthorized, "authentication_failed", "passkey verification failed")
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), passkeyAccountVersionKey{}, version))
 	}
 
 	// Write the authenticated user_id AND the real recovery_required status to
