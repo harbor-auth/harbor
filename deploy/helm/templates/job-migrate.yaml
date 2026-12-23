@@ -67,16 +67,14 @@ spec:
         - name: migrate
           image: {{ include "harbor.migrate.image" . | quote }}
           imagePullPolicy: {{ .Values.global.image.pullPolicy }}
-          # $(DATABASE_URL) is substituted by the kubelet before exec, so the
-          # resolved DSN appears in the process arg list. The risk is low — the
-          # container is single-process, unprivileged, and short-lived — but
-          # prefer this over a shell wrapper which would add a shell layer.
+          # golang-migrate includes its database URL in open errors. Remove
+          # URLs before they reach pod logs and preserve a failed exit status.
+          command: ["/bin/sh", "-ec"]
           args:
-            - "-path"
-            - "/migrations"
-            - "-database"
-            - "$(DATABASE_URL)"
-            - "up"
+            - |
+              set -o pipefail
+              /migrate -path /migrations -database "$DATABASE_URL" up 2>&1 \
+                | sed -E 's#postgres(ql)?://[^[:space:]"]+#<database URL redacted>#g'
           env:
             - name: DATABASE_URL
               valueFrom:
