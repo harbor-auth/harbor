@@ -24,6 +24,9 @@ type Querier interface {
 	// the mail provider accepts the message; failures release it with backoff.
 	ClaimRecoveryMail(ctx context.Context, arg ClaimRecoveryMailParams) ([]RecoveryMailDelivery, error)
 	ClearStagedRecoverySettingsCodes(ctx context.Context, arg ClearStagedRecoverySettingsCodesParams) (int64, error)
+	// Activation and step-up share the replay ledger with account recovery, but
+	// they must work before a user opts into authenticator recovery.
+	ConsumeMFATOTPTimeStep(ctx context.Context, arg ConsumeMFATOTPTimeStepParams) (int64, error)
 	// Atomically marks a recovery code as used (only if unused). Returns the
 	// updated row if successful, or no rows if the code was already used.
 	// This is the core fail-closed operation: a code can only be consumed once.
@@ -275,6 +278,9 @@ type Querier interface {
 	// The partial unique index idx_signing_keys_one_active guarantees at most one.
 	GetActiveSigningKey(ctx context.Context) (SigningKey, error)
 	GetBYODomainByName(ctx context.Context, arg GetBYODomainByNameParams) (ByoDomain, error)
+	// A passkey login binds the session to a version only if that passkey still
+	// belongs to the account in the same database snapshot.
+	GetBrowserAccountSessionVersion(ctx context.Context, arg GetBrowserAccountSessionVersionParams) (int64, error)
 	GetBusinessRecoveryReady(ctx context.Context, arg GetBusinessRecoveryReadyParams) (bool, error)
 	// Returns the namespace row regardless of deleted_at — the caller decides
 	// whether a soft-deleted row should be treated as not-found (mirrors the

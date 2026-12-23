@@ -4,6 +4,7 @@ package clients_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,9 +15,35 @@ import (
 	"github.com/google/uuid"
 	"github.com/harbor-auth/harbor/internal/clients"
 	db "github.com/harbor-auth/harbor/internal/gen/db"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func TestIntegrationBrowserSessionVersionRejectsRetiredPasskey(t *testing.T) {
+	ctx := context.Background()
+	pool := businessDecisionPool(t)
+	userID := uuid.New()
+	credentialID := []byte("browser-test-passkey")
+	if _, err := pool.Exec(ctx, `INSERT INTO users(id,region,status,dek_wrapped,pairwise_secret)
+ VALUES($1,'EU','active',decode('01','hex'),decode('02','hex'))`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO credentials(id,region,user_id,type,webauthn_pubkey,webauthn_cred_id)
+ VALUES($1,'EU',$2,'passkey',decode('01','hex'),$3)`, uuid.New(), userID, credentialID); err != nil {
+		t.Fatal(err)
+	}
+	store := clients.NewDBAccountSessionVersions(db.New(pool))
+	if version, err := store.BrowserSessionVersion(ctx, userID.String(), credentialID); err != nil || version != 1 {
+		t.Fatalf("live passkey browser version = %d, %v", version, err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM credentials WHERE user_id=$1`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.BrowserSessionVersion(ctx, userID.String(), credentialID); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("retired passkey should never bind a new session: %v", err)
+	}
+}
 
 func businessDecisionPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()

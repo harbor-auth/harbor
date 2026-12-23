@@ -33,6 +33,7 @@ type ownerRecoveryState struct {
 	PendingChallengeID           string `json:"pending_challenge_id,omitempty"`
 	PendingVerified              bool   `json:"pending_verified,omitempty"`
 	OwnerEligible                bool   `json:"owner_eligible"`
+	AuthenticatorFactorID        string `json:"authenticator_factor_id,omitempty"`
 	AuthenticatorRecoveryEnabled bool   `json:"authenticator_recovery_enabled"`
 }
 
@@ -101,8 +102,12 @@ func (s *Server) GetOwnerRecoveryState(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
 		return
 	}
-	result := ownerRecoveryState{Policy: state.RecoveryPolicy}
-	if err := s.ownerRecovery.pool.QueryRow(r.Context(), `SELECT recovery_authenticator_enabled FROM account_security_state WHERE user_id=$1 AND region=$2`, uid, s.ownerRecovery.region).Scan(&result.AuthenticatorRecoveryEnabled); err != nil {
+	result := ownerRecoveryState{Policy: state.RecoveryPolicy, AuthenticatorRecoveryEnabled: state.RecoveryAuthenticatorEnabled}
+	if err := s.ownerRecovery.pool.QueryRow(r.Context(), `
+SELECT COALESCE((SELECT id::text FROM mfa_factors
+ WHERE user_id=$1 AND region=$2 AND type='totp' AND used
+ ORDER BY created_at DESC, id LIMIT 1), '')
+`, uid, s.ownerRecovery.region).Scan(&result.AuthenticatorFactorID); err != nil {
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
 		return
 	}

@@ -830,6 +830,30 @@ func (q *Queries) GetAccountSessionVersion(ctx context.Context, arg GetAccountSe
 	return column_1, err
 }
 
+const getBrowserAccountSessionVersion = `-- name: GetBrowserAccountSessionVersion :one
+SELECT COALESCE(s.session_version, 1)::bigint
+FROM users u LEFT JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
+WHERE u.id=$1 AND u.status='active'
+ AND ($2::bytea IS NULL OR EXISTS (
+ SELECT 1 FROM credentials c WHERE c.user_id=u.id AND c.region=u.region
+ AND c.type='passkey' AND c.webauthn_cred_id=$2::bytea
+ ))
+`
+
+type GetBrowserAccountSessionVersionParams struct {
+	UserID       pgtype.UUID `json:"user_id"`
+	CredentialID []byte      `json:"credential_id"`
+}
+
+// A passkey login binds the session to a version only if that passkey still
+// belongs to the account in the same database snapshot.
+func (q *Queries) GetBrowserAccountSessionVersion(ctx context.Context, arg GetBrowserAccountSessionVersionParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getBrowserAccountSessionVersion, arg.UserID, arg.CredentialID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const getBusinessRecoveryReady = `-- name: GetBusinessRecoveryReady :one
 SELECT EXISTS (
  SELECT 1 FROM business_recovery_eligibility e

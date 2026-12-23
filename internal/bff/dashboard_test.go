@@ -163,7 +163,7 @@ func TestDashboardSecurityRecoveryCanonicalRouteRequiresAuthentication(t *testin
 		ctx  func(*http.Request) *http.Request
 		want int
 	}{
-		{name: "anonymous", ctx: func(r *http.Request) *http.Request { return r }, want: http.StatusUnauthorized},
+		{name: "anonymous", ctx: func(r *http.Request) *http.Request { return r }, want: http.StatusSeeOther},
 		{name: "authenticated", ctx: func(r *http.Request) *http.Request { return r.WithContext(ContextWithUserID(r.Context(), "user-a")) }, want: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -172,6 +172,9 @@ func TestDashboardSecurityRecoveryCanonicalRouteRequiresAuthentication(t *testin
 			mux.ServeHTTP(rec, req)
 			if rec.Code != tc.want {
 				t.Fatalf("GET /security/recovery status = %d, want %d", rec.Code, tc.want)
+			}
+			if tc.name == "anonymous" && rec.Header().Get("Location") != "/signin?return_to=%2Fsecurity%2Frecovery" {
+				t.Fatalf("unexpected recovery sign-in destination: %q", rec.Header().Get("Location"))
 			}
 		})
 	}

@@ -11,6 +11,37 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const consumeMFATOTPTimeStep = `-- name: ConsumeMFATOTPTimeStep :execrows
+INSERT INTO recovery_totp_steps(user_id,region,factor_id,time_step)
+SELECT u.id,u.region,f.id,$1
+FROM users u JOIN mfa_factors f ON f.user_id=u.id AND f.region=u.region
+WHERE u.id=$2 AND u.region=$3 AND u.status='active'
+ AND f.id=$4 AND f.type='totp'
+ON CONFLICT DO NOTHING
+`
+
+type ConsumeMFATOTPTimeStepParams struct {
+	TimeStep int64       `json:"time_step"`
+	UserID   pgtype.UUID `json:"user_id"`
+	Region   string      `json:"region"`
+	FactorID pgtype.UUID `json:"factor_id"`
+}
+
+// Activation and step-up share the replay ledger with account recovery, but
+// they must work before a user opts into authenticator recovery.
+func (q *Queries) ConsumeMFATOTPTimeStep(ctx context.Context, arg ConsumeMFATOTPTimeStepParams) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeMFATOTPTimeStep,
+		arg.TimeStep,
+		arg.UserID,
+		arg.Region,
+		arg.FactorID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const createMFAFactor = `-- name: CreateMFAFactor :one
 INSERT INTO mfa_factors (
     id, region, user_id, type, secret, code_hash

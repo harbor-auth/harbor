@@ -34,3 +34,12 @@ WHERE id = $1;
 -- name: DeleteMFAFactorsByUser :exec
 DELETE FROM mfa_factors
 WHERE user_id = sqlc.arg(user_id) AND region = sqlc.arg(region);
+-- name: ConsumeMFATOTPTimeStep :execrows
+-- Activation and step-up share the replay ledger with account recovery, but
+-- they must work before a user opts into authenticator recovery.
+INSERT INTO recovery_totp_steps(user_id,region,factor_id,time_step)
+SELECT u.id,u.region,f.id,sqlc.arg(time_step)
+FROM users u JOIN mfa_factors f ON f.user_id=u.id AND f.region=u.region
+WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active'
+ AND f.id=sqlc.arg(factor_id) AND f.type='totp'
+ON CONFLICT DO NOTHING;

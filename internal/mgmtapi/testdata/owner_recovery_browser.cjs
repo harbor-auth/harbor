@@ -18,6 +18,7 @@ const { chromium } = require('playwright');
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
+    await page.route('**/mfa/factors', route => route.fulfill({ status: 403 }));
     const cdp = await context.newCDPSession(page);
     await cdp.send('WebAuthn.enable');
     const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
@@ -50,6 +51,7 @@ const { chromium } = require('playwright');
     const skipped = stateResponse.state;
     assert.equal(skipped.policy, 'email');
     assert.equal(skipped.has_backup, false);
+    assert.equal(skipped.authenticator_factor_id, fixture.activeFactorId);
     await page.getByRole('button', { name: 'Return to owner recovery setup' }).click();
     await page.getByText('Add and verify a distinct second email to continue.').waitFor();
 

@@ -178,7 +178,8 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	}
 
 	q := db.New(pool)
-	bffStore := bff.NewRedisBFFSessionStore(redisClient, bffSessionTTL)
+	accountVersions := clients.NewDBAccountSessionVersions(q)
+	bffStore := bff.NewRedisBFFSessionStore(redisClient, bffSessionTTL).WithAccountVersions(accountVersions.BrowserSessionVersion)
 	enrollmentSessions := mgmtapi.NewRedisEnrollmentSessionStore(redisClient)
 	identifierStore := clients.NewDBIdentifierStore(pool, kp, crypto.NewCipher())
 	credentialStore := webauthn.NewDBStore(q).WithPool(pool).WithAccountLabels(identifierStore)
@@ -444,7 +445,8 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		))
 	}
 	signupHandler.WithSignupRegion(string(reg)).Routes(mux)
-	loginHandler := bff.NewLoginHandler(bffStore, newBFFWebAuthnAdapter(webauthnService), bff.DiscoverableUserResolver{}, authorizeCompleteURL)
+	loginHandler := bff.NewLoginHandler(bffStore, newBFFWebAuthnAdapter(webauthnService), bff.DiscoverableUserResolver{}, authorizeCompleteURL).
+		WithAccountVersions(accountVersions.BrowserSessionVersion)
 	mux.HandleFunc("GET /login", loginHandler.BeginLogin)
 	mux.HandleFunc("POST /login/complete", loginHandler.FinishLogin)
 	signinHandler, err := bff.NewSigninHandler(bffStore, dashboardTemplates, bffSessionTTL, returnToAllowlist, logger)
