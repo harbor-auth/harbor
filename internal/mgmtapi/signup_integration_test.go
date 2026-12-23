@@ -142,6 +142,24 @@ func TestEmailSignupIntegration(t *testing.T) {
 	if err != nil || security.RecoveryPolicy != "email" {
 		t.Fatalf("signup recovery policy: %+v %v", security, err)
 	}
+	if _, err = pool.Exec(ctx, `UPDATE users SET status='active' WHERE id=$1`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if eligible, err := signupRecoverySkipEligible(ctx, pool, result.UserID, "EU"); err != nil || !eligible {
+		t.Fatalf("active signup with verified primary was not eligible to skip saved codes: %v %v", eligible, err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE recovery_contacts SET active=false WHERE user_id=$1 AND region='EU' AND role='primary'`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if eligible, err := signupRecoverySkipEligible(ctx, pool, result.UserID, "EU"); err != nil || eligible {
+		t.Fatalf("signup without a verified primary was eligible to skip saved codes: %v %v", eligible, err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE recovery_contacts SET active=true WHERE user_id=$1 AND region='EU' AND role='primary'`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE users SET status='pending' WHERE id=$1`, uid); err != nil {
+		t.Fatal(err)
+	}
 
 	handle := uid.Bytes[:]
 	user, err := webauthn.NewDBStore(q).WithAccountLabels(identifiers).GetUser(ctx, handle)
@@ -527,12 +545,21 @@ func TestEmailSignupIntegration(t *testing.T) {
 	if _, err = pool.Exec(ctx, `INSERT INTO mfa_factors(id,user_id,region,type,secret) VALUES($1,$2,'EU','totp',decode('01','hex'))`, totpID, ownerUID); err != nil {
 		t.Fatal(err)
 	}
+	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || ready {
+		t.Fatalf("pending authenticator qualified as a backup: %v %v", ready, err)
+	}
 	security, err = q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: ownerUID, Region: "EU"})
 	if err != nil || security.RecoveryPolicy != "business_two_email" {
 		t.Fatalf("adding an authenticator changed the two-email opt-in: %+v %v", security, err)
 	}
+	if _, err = pool.Exec(ctx, `UPDATE account_security_state SET recovery_authenticator_enabled=true WHERE user_id=$1 AND region='EU'`, ownerUID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE mfa_factors SET used=true WHERE id=$1`, totpID); err != nil {
+		t.Fatal(err)
+	}
 	if ready, err := tokens.BusinessRecoveryReady(ctx, "new-owner-token", clientID, "EU"); err != nil || !ready {
-		t.Fatalf("confirmed authenticator did not qualify as a backup: %v %v", ready, err)
+		t.Fatalf("confirmed opted-in authenticator did not qualify as a backup: %v %v", ready, err)
 	}
 	if _, err = pool.Exec(ctx, `DELETE FROM mfa_factors WHERE id=$1`, totpID); err != nil {
 		t.Fatal(err)

@@ -282,6 +282,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("parse dashboard templates: %w", err)
 	}
+	returnToAllowlist := splitAndTrim(os.Getenv("RETURN_TO_ALLOWLIST"))
 	dashboardHandler, err := bff.NewDashboardHandler(
 		grantStore,
 		sessionStore,
@@ -294,7 +295,8 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("configure dashboard handler: %w", err)
 	}
-	signupHandler, err := bff.NewSignupHandler(dashboardTemplates, bffStore, auditRecorder, splitAndTrim(os.Getenv("RETURN_TO_ALLOWLIST")), logger)
+	dashboardHandler.WithSignupReturnTo(bffStore, returnToAllowlist).WithCloudRecoveryReturnURL(os.Getenv("CLOUD_RECOVERY_RETURN_URL"))
+	signupHandler, err := bff.NewSignupHandler(dashboardTemplates, bffStore, auditRecorder, returnToAllowlist, logger)
 	if err != nil {
 		return fmt.Errorf("configure signup handler: %w", err)
 	}
@@ -445,7 +447,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	loginHandler := bff.NewLoginHandler(bffStore, newBFFWebAuthnAdapter(webauthnService), bff.DiscoverableUserResolver{}, authorizeCompleteURL)
 	mux.HandleFunc("GET /login", loginHandler.BeginLogin)
 	mux.HandleFunc("POST /login/complete", loginHandler.FinishLogin)
-	signinHandler, err := bff.NewSigninHandler(bffStore, dashboardTemplates, bffSessionTTL, splitAndTrim(os.Getenv("RETURN_TO_ALLOWLIST")), logger)
+	signinHandler, err := bff.NewSigninHandler(bffStore, dashboardTemplates, bffSessionTTL, returnToAllowlist, logger)
 	if err != nil {
 		return fmt.Errorf("configure signin handler: %w", err)
 	}

@@ -14,6 +14,7 @@ type Querier interface {
 	ActivatePendingRecoveryContact(ctx context.Context, arg ActivatePendingRecoveryContactParams) (int64, error)
 	AddRecoveryRequestContact(ctx context.Context, arg AddRecoveryRequestContactParams) (int64, error)
 	AdvanceAccountSessionVersion(ctx context.Context, arg AdvanceAccountSessionVersionParams) (int64, error)
+	AdvanceRecoveryCodesVersion(ctx context.Context, arg AdvanceRecoveryCodesVersionParams) (int64, error)
 	ApplyCloudClientMutation(ctx context.Context, arg ApplyCloudClientMutationParams) ([]byte, error)
 	ApplyCloudClientOperation(ctx context.Context, arg ApplyCloudClientOperationParams) ([]byte, error)
 	BindAccountToken(ctx context.Context, arg BindAccountTokenParams) (int64, error)
@@ -22,6 +23,7 @@ type Querier interface {
 	// Claim is safe across worker replicas. The worker must acknowledge only after
 	// the mail provider accepts the message; failures release it with backoff.
 	ClaimRecoveryMail(ctx context.Context, arg ClaimRecoveryMailParams) ([]RecoveryMailDelivery, error)
+	ClearStagedRecoverySettingsCodes(ctx context.Context, arg ClearStagedRecoverySettingsCodesParams) (int64, error)
 	// Atomically marks a recovery code as used (only if unused). Returns the
 	// updated row if successful, or no rows if the code was already used.
 	// This is the core fail-closed operation: a code can only be consumed once.
@@ -196,6 +198,7 @@ type Querier interface {
 	// future namespace id reuse can never resolve through a stale mapping.
 	DeleteFederatedIdentitiesByNamespace(ctx context.Context, namespaceID string) error
 	DeleteMFAFactor(ctx context.Context, id pgtype.UUID) error
+	DeleteMFAFactorsByUser(ctx context.Context, arg DeleteMFAFactorsByUserParams) error
 	DeletePendingRecoveryContact(ctx context.Context, arg DeletePendingRecoveryContactParams) (int64, error)
 	// Deletes all recovery codes for a user. Used when regenerating codes
 	// (old codes are invalidated when new ones are issued).
@@ -203,8 +206,18 @@ type Querier interface {
 	// DeleteRelyingParty removes a client registration (RFC 7592 DELETE). Used for
 	// dynamic client de-registration. Cascades to grants via FK.
 	DeleteRelyingParty(ctx context.Context, clientID string) error
+	DisableRecoveryAuthenticatorAfterMFARemoval(ctx context.Context, arg DisableRecoveryAuthenticatorAfterMFARemovalParams) (int64, error)
 	DrainActiveSigningKey(ctx context.Context, retireAfter pgtype.Timestamptz) error
+	// Confirmed saved codes can satisfy a current non-owner Cloud protection
+	// decision. This deliberately does not enable owner two-email recovery.
+	EnableBusinessProtectionFromRecoveryCodes(ctx context.Context, arg EnableBusinessProtectionFromRecoveryCodesParams) (int64, error)
 	EnableBusinessTwoEmailRecovery(ctx context.Context, arg EnableBusinessTwoEmailRecoveryParams) (int64, error)
+	// Enabling an already-confirmed factor is a recovery policy change. Keep the
+	// business delayed two-email policy intact while making mixed proof paths
+	// immediately available. Personal accounts move from email-only to protected.
+	// The account lock is held by the caller and the passkey intent is consumed in
+	// the same transaction.
+	EnableRecoveryAuthenticator(ctx context.Context, arg EnableRecoveryAuthenticatorParams) (int64, error)
 	// Queries for the revocation_outbox table (durable theft-signal delivery;
 	// DESIGN §3.5, §3.5.2, §10). The query IS the contract (DESIGN §1.3):
 	// `sqlc generate` (via @codegen) produces typed Go — never hand-write DB types.
@@ -310,6 +323,7 @@ type Querier interface {
 	// Gets the current lockout state for a user. Returns NULL if no record
 	// exists (user has never failed a recovery attempt).
 	GetRecoveryAttempts(ctx context.Context, userID pgtype.UUID) (RecoveryAttempt, error)
+	GetRecoveryAuthenticatorRemovalState(ctx context.Context, arg GetRecoveryAuthenticatorRemovalStateParams) (GetRecoveryAuthenticatorRemovalStateRow, error)
 	// Retrieves all recovery codes for a user (used and unused).
 	// Caller uses this to validate a submitted code against the hashes.
 	GetRecoveryCodesByUser(ctx context.Context, userID pgtype.UUID) ([]RecoveryCode, error)
@@ -378,6 +392,7 @@ type Querier interface {
 	// Retrieves a signing key by its kid (key identifier). Used for token
 	// verification when the kid is known from the JWT header.
 	GetSigningKeyByKid(ctx context.Context, kid string) (SigningKey, error)
+	GetStagedRecoverySettingsCodes(ctx context.Context, arg GetStagedRecoverySettingsCodesParams) (GetStagedRecoverySettingsCodesRow, error)
 	GetUser(ctx context.Context, id pgtype.UUID) (User, error)
 	IncrementPendingRecoveryContactAttempt(ctx context.Context, arg IncrementPendingRecoveryContactAttemptParams) (int64, error)
 	// Increment retry count and set next attempt time with exponential backoff.
@@ -403,6 +418,9 @@ type Querier interface {
 	// JTI), update reason/expires_at to latest values. This is idempotent so
 	// retries and duplicate pub/sub messages are safe.
 	InsertRevokedJTI(ctx context.Context, arg InsertRevokedJTIParams) (RevokedJti, error)
+	// A stale approval may be acknowledged as terminal during deny-only cleanup.
+	// Unknown tokens and live bindings deliberately return false.
+	IsExpiredBusinessRecoveryApproval(ctx context.Context, arg IsExpiredBusinessRecoveryApprovalParams) (bool, error)
 	ListAccountIdentifiers(ctx context.Context, userID pgtype.UUID) ([]AccountIdentifier, error)
 	ListActiveRecoveryContacts(ctx context.Context, arg ListActiveRecoveryContactsParams) ([]RecoveryContact, error)
 	// ListActiveRevokedJTIs returns all JTIs that are still within their JWT's
@@ -465,6 +483,7 @@ type Querier interface {
 	ReactivateRelayAddress(ctx context.Context, id pgtype.UUID) error
 	RecordBusinessRecoveryEligibility(ctx context.Context, arg RecordBusinessRecoveryEligibilityParams) (int64, error)
 	RecordRecoveryAuditEvent(ctx context.Context, arg RecordRecoveryAuditEventParams) error
+	RecordVersionedBusinessRecoveryDecision(ctx context.Context, arg RecordVersionedBusinessRecoveryDecisionParams) (*bool, error)
 	ReplaceUserDEK(ctx context.Context, arg ReplaceUserDEKParams) error
 	// Resets the lockout state for a user after successful recovery.
 	// Clears failed_count and locked_until.
@@ -544,6 +563,7 @@ type Querier interface {
 	// 0016_relay_addresses.up.sql), so deleting a client any user has consented
 	// to, or that has an active relay address, would raise SQLSTATE 23503.
 	SoftDeleteNamespacedClient(ctx context.Context, arg SoftDeleteNamespacedClientParams) error
+	StageRecoverySettingsCodes(ctx context.Context, arg StageRecoverySettingsCodesParams) (int64, error)
 	StoreRecoveryEmailCodeVerifier(ctx context.Context, arg StoreRecoveryEmailCodeVerifierParams) (int64, error)
 	// Bumps last_seen_at on an existing mapping (called on every successful
 	// resolve, not just creation, so the row reflects the subject's most recent

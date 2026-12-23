@@ -72,6 +72,26 @@ func TestIntrospectRequiresCurrentRegionalAccountTokenBinding(t *testing.T) {
 	}
 }
 
+func TestBusinessEligibilityTokenConfirmsSignedStaleBindingWithoutLeakingIntrospectionClaims(t *testing.T) {
+	signer := newTestSigner(t)
+	issuer := NewJWTIssuer(JWTIssuerConfig{Signer: signer, Now: fixedNow})
+	tokens, err := issuer.Issue(t.Context(), IssueParams{Issuer: "https://eu.harbor.id", Subject: "ppid-test-user", GrantID: "grant-00000001", ClientID: "demo-client", Scope: "openid profile", SessionVersion: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intro := testIntrospector(t, signer, func(cfg *IntrospectConfig) {
+		cfg.BusinessClientID = "demo-client"
+		cfg.AccountTokens = accountTokenVerifierFunc(func(context.Context, string, string, string, string, int64) (bool, error) { return false, nil })
+	})
+	if resp := intro.Introspect(t.Context(), IntrospectRequest{Token: tokens.AccessToken, ClientID: "demo-client"}); resp.Active || resp.Jti != "" {
+		t.Fatalf("regular introspection must keep stale-token claims hidden: %+v", resp)
+	}
+	tokenID, region, valid, current, err := intro.BusinessEligibilityToken(t.Context(), tokens.AccessToken, "demo-client")
+	if err != nil || !valid || current || tokenID != tokens.AccessTokenID || region != "EU" {
+		t.Fatalf("signed stale business token result=(%q,%q,%v,%v) err=%v", tokenID, region, valid, current, err)
+	}
+}
+
 // TestIntrospectValidToken verifies that a valid token returns active + claims.
 func TestIntrospectValidToken(t *testing.T) {
 	signer := newTestSigner(t)

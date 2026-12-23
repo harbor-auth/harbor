@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-23
+goal: Close the reviewed account recovery smoke-test findings with safe policy eligibility, factor consent, signup recovery-code handling, and verified Core and Cloud integration.

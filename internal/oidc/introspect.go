@@ -236,3 +236,38 @@ func (i *Introspector) Introspect(ctx context.Context, req IntrospectRequest) In
 	}
 	return resp
 }
+
+// BusinessEligibilityToken validates a business client's access token while
+// exposing only the token ID, region and current-session result to Core's
+// authenticated eligibility endpoint. This lets deny-only cleanup distinguish
+// a safely stale account binding from an unknown, expired, revoked or
+// cross-client token without changing RFC 7662's inactive response.
+func (i *Introspector) BusinessEligibilityToken(ctx context.Context, token, clientID string) (tokenID, region string, valid, current bool, err error) {
+	if i.businessClientID == "" || clientID != i.businessClientID || i.verifier == nil {
+		return "", "", false, false, nil
+	}
+	claims, verifyErr := i.verifier.VerifyAccessToken(ctx, token, AccessTokenRequirements{ExpectedAudience: clientID})
+	verified := verifyErr == nil && claims != nil
+	if !verified || claims.GrantID == "" || i.grants == nil || i.clients == nil {
+		return "", "", false, false, nil
+	}
+	client, registered := i.clients.Lookup(ctx, claims.Audience)
+	if !registered || len(scopesMissing(client.ScopesAllowed, strings.Fields(claims.Scope))) > 0 {
+		return "", "", false, false, nil
+	}
+	grant, found, lookupErr := i.grants.FindGrantByPPID(ctx, claims.Subject, claims.Audience)
+	if lookupErr != nil {
+		return "", "", false, false, lookupErr
+	}
+	if !found || grant.ID != claims.GrantID || grant.UserID == "" || grant.Region == "" || len(scopesMissing(ConsentedScopes(grant), strings.Fields(claims.Scope))) > 0 {
+		return "", "", false, false, nil
+	}
+	current = true
+	if i.accountTokens != nil {
+		current, err = i.accountTokens.IsAccountTokenCurrent(ctx, claims.JTI, grant.UserID, grant.Region, claims.Audience)
+		if err != nil {
+			return "", "", false, false, err
+		}
+	}
+	return claims.JTI, grant.Region, true, current, nil
+}

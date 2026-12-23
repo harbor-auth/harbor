@@ -88,6 +88,25 @@ func (q *Queries) AdvanceAccountSessionVersion(ctx context.Context, arg AdvanceA
 	return session_version, err
 }
 
+const advanceRecoveryCodesVersion = `-- name: AdvanceRecoveryCodesVersion :execrows
+UPDATE account_security_state
+SET policy_version=policy_version+1,session_version=session_version+1,updated_at=now()
+WHERE user_id=$1 AND region=$2
+`
+
+type AdvanceRecoveryCodesVersionParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) AdvanceRecoveryCodesVersion(ctx context.Context, arg AdvanceRecoveryCodesVersionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, advanceRecoveryCodesVersion, arg.UserID, arg.Region)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const bindAccountToken = `-- name: BindAccountToken :execrows
 INSERT INTO account_token_bindings(token_id,user_id,region,client_id,session_version,expires_at)
 SELECT $1,s.user_id,s.region,$2,s.session_version,$3
@@ -211,6 +230,32 @@ func (q *Queries) ClaimRecoveryMail(ctx context.Context, arg ClaimRecoveryMailPa
 	return items, nil
 }
 
+const clearStagedRecoverySettingsCodes = `-- name: ClearStagedRecoverySettingsCodes :execrows
+UPDATE recovery_settings_intents SET staged_codes = '[]'::jsonb
+WHERE id = $1 AND user_id = $2 AND region = $3
+  AND session_id = $4 AND consumed_at IS NOT NULL AND expires_at > now()
+`
+
+type ClearStagedRecoverySettingsCodesParams struct {
+	ID        pgtype.UUID `json:"id"`
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	SessionID string      `json:"session_id"`
+}
+
+func (q *Queries) ClearStagedRecoverySettingsCodes(ctx context.Context, arg ClearStagedRecoverySettingsCodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, clearStagedRecoverySettingsCodes,
+		arg.ID,
+		arg.UserID,
+		arg.Region,
+		arg.SessionID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const consumeRecoveryEmailCode = `-- name: ConsumeRecoveryEmailCode :execrows
 UPDATE recovery_request_contacts rc SET code_consumed_at=now()
 FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
@@ -268,8 +313,9 @@ const consumeRecoveryTOTPTimeStep = `-- name: ConsumeRecoveryTOTPTimeStep :execr
 INSERT INTO recovery_totp_steps(user_id,region,factor_id,time_step)
 SELECT u.id,u.region,f.id,$1
 FROM users u JOIN mfa_factors f ON f.user_id=u.id AND f.region=u.region
+JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
 WHERE u.id=$2 AND u.region=$3
- AND f.id=$4 AND f.type='totp'
+ AND f.id=$4 AND f.type='totp' AND f.used AND s.recovery_authenticator_enabled
 ON CONFLICT DO NOTHING
 `
 
@@ -300,7 +346,7 @@ FROM users u JOIN account_security_state s ON s.user_id=u.id AND s.region=u.regi
 WHERE u.id=$6 AND u.region=$7 AND u.status='active'
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=u.id AND c.region=u.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
 ON CONFLICT(user_id,region) DO UPDATE SET id=EXCLUDED.id,address_hash=EXCLUDED.address_hash,address_encrypted=EXCLUDED.address_encrypted,
- code_verifier=EXCLUDED.code_verifier,expires_at=EXCLUDED.expires_at,attempts=0,created_at=now()
+ code_verifier=EXCLUDED.code_verifier,expires_at=EXCLUDED.expires_at,verified_at=NULL,attempts=0,created_at=now()
 RETURNING id, user_id, region, address_hash, address_encrypted, code_verifier, expires_at, verified_at, attempts, created_at
 `
 
@@ -428,9 +474,9 @@ func (q *Queries) CreateRecoveryRequest(ctx context.Context, arg CreateRecoveryR
 }
 
 const createRecoverySettingsIntent = `-- name: CreateRecoverySettingsIntent :exec
-INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,pending_contact_id,change_hash,owner_eligible,expires_at)
-SELECT $1,u.id,u.region,$2,$3,$4,$5,$6,$7
-FROM users u WHERE u.id=$8 AND u.region=$9 AND u.status='active'
+INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,pending_contact_id,factor_id,change_hash,owner_eligible,expires_at)
+SELECT $1,u.id,u.region,$2,$3,$4,$5,$6,$7,$8
+FROM users u WHERE u.id=$9 AND u.region=$10 AND u.status='active'
 `
 
 type CreateRecoverySettingsIntentParams struct {
@@ -438,6 +484,7 @@ type CreateRecoverySettingsIntentParams struct {
 	SessionID           string             `json:"session_id"`
 	WebauthnSessionHash []byte             `json:"webauthn_session_hash"`
 	PendingContactID    pgtype.UUID        `json:"pending_contact_id"`
+	FactorID            pgtype.UUID        `json:"factor_id"`
 	ChangeHash          []byte             `json:"change_hash"`
 	OwnerEligible       bool               `json:"owner_eligible"`
 	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
@@ -451,6 +498,7 @@ func (q *Queries) CreateRecoverySettingsIntent(ctx context.Context, arg CreateRe
 		arg.SessionID,
 		arg.WebauthnSessionHash,
 		arg.PendingContactID,
+		arg.FactorID,
 		arg.ChangeHash,
 		arg.OwnerEligible,
 		arg.ExpiresAt,
@@ -492,6 +540,70 @@ func (q *Queries) DeletePendingRecoveryContact(ctx context.Context, arg DeletePe
 	return result.RowsAffected(), nil
 }
 
+const disableRecoveryAuthenticatorAfterMFARemoval = `-- name: DisableRecoveryAuthenticatorAfterMFARemoval :execrows
+UPDATE account_security_state s
+SET recovery_authenticator_enabled=false,
+    policy_version=policy_version+1,
+    session_version=session_version+1,
+    updated_at=now()
+FROM users u
+WHERE s.user_id=$1 AND s.region=$2
+  AND u.id=s.user_id AND u.region=s.region
+  AND s.recovery_authenticator_enabled
+`
+
+type DisableRecoveryAuthenticatorAfterMFARemovalParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) DisableRecoveryAuthenticatorAfterMFARemoval(ctx context.Context, arg DisableRecoveryAuthenticatorAfterMFARemovalParams) (int64, error) {
+	result, err := q.db.Exec(ctx, disableRecoveryAuthenticatorAfterMFARemoval, arg.UserID, arg.Region)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const enableBusinessProtectionFromRecoveryCodes = `-- name: EnableBusinessProtectionFromRecoveryCodes :execrows
+UPDATE account_security_state s SET recovery_policy='protected', business_protected=true
+FROM recovery_settings_intents i
+WHERE s.user_id=$1 AND s.region=$2
+ AND i.id=$3 AND i.user_id=s.user_id AND i.region=s.region
+ AND i.session_id=$4 AND i.expires_at>now() AND i.consumed_at IS NOT NULL
+ AND EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
+ AND EXISTS (
+  SELECT 1 FROM business_recovery_eligibility e
+  JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND e.operation='record' AND NOT e.owner_eligible
+   AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version
+   AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND NOT h.owner_eligible AND h.decision_version=e.decision_version))
+ )
+`
+
+type EnableBusinessProtectionFromRecoveryCodesParams struct {
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	IntentID  pgtype.UUID `json:"intent_id"`
+	SessionID string      `json:"session_id"`
+}
+
+// Confirmed saved codes can satisfy a current non-owner Cloud protection
+// decision. This deliberately does not enable owner two-email recovery.
+func (q *Queries) EnableBusinessProtectionFromRecoveryCodes(ctx context.Context, arg EnableBusinessProtectionFromRecoveryCodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, enableBusinessProtectionFromRecoveryCodes,
+		arg.UserID,
+		arg.Region,
+		arg.IntentID,
+		arg.SessionID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const enableBusinessTwoEmailRecovery = `-- name: EnableBusinessTwoEmailRecovery :execrows
 UPDATE account_security_state s SET recovery_policy='business_two_email',business_protected=true,
  policy_version=policy_version+1,session_version=session_version+1,updated_at=now()
@@ -503,9 +615,11 @@ WHERE s.user_id=$1 AND s.region=$2 AND u.id=s.user_id AND u.region=s.region
  AND s.recovery_policy<>'business_two_email'
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.verified_at IS NOT NULL)
- AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.address_hash=i.change_hash)
  AND EXISTS (SELECT 1 FROM business_recovery_eligibility e JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
-  WHERE e.user_id=s.user_id AND e.region=s.region AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version)
+  LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND b.expires_at>now() AND b.session_version=s.session_version
+   AND e.expires_at>now() AND e.operation='record' AND e.owner_eligible
+   AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND h.owner_eligible AND h.decision_version=e.decision_version)))
 `
 
 type EnableBusinessTwoEmailRecoveryParams struct {
@@ -521,6 +635,55 @@ func (q *Queries) EnableBusinessTwoEmailRecovery(ctx context.Context, arg Enable
 		arg.Region,
 		arg.IntentID,
 		arg.SessionID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const enableRecoveryAuthenticator = `-- name: EnableRecoveryAuthenticator :execrows
+UPDATE account_security_state s SET
+ recovery_policy=CASE WHEN s.business_protected THEN s.recovery_policy ELSE 'protected' END,
+ recovery_authenticator_enabled=true,
+ business_protected=s.business_protected OR EXISTS (
+  SELECT 1 FROM business_recovery_eligibility e JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND e.operation='record' AND NOT e.owner_eligible
+   AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version
+   AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND NOT h.owner_eligible AND h.decision_version=e.decision_version))
+   AND ((SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')>=2
+    OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL))
+ ),
+ policy_version=s.policy_version+1,session_version=s.session_version+1,updated_at=now()
+FROM users u,recovery_settings_intents i
+WHERE s.user_id=$1 AND s.region=$2 AND u.id=s.user_id AND u.region=s.region
+ AND i.id=$3 AND i.user_id=s.user_id AND i.region=s.region
+ AND i.session_id=$4 AND i.expires_at>now() AND i.consumed_at IS NULL AND NOT i.owner_eligible
+ AND i.factor_id=$5
+ AND EXISTS (SELECT 1 FROM mfa_factors f WHERE f.id=$5 AND f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used)
+`
+
+type EnableRecoveryAuthenticatorParams struct {
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	IntentID  pgtype.UUID `json:"intent_id"`
+	SessionID string      `json:"session_id"`
+	FactorID  pgtype.UUID `json:"factor_id"`
+}
+
+// Enabling an already-confirmed factor is a recovery policy change. Keep the
+// business delayed two-email policy intact while making mixed proof paths
+// immediately available. Personal accounts move from email-only to protected.
+// The account lock is held by the caller and the passkey intent is consumed in
+// the same transaction.
+func (q *Queries) EnableRecoveryAuthenticator(ctx context.Context, arg EnableRecoveryAuthenticatorParams) (int64, error) {
+	result, err := q.db.Exec(ctx, enableRecoveryAuthenticator,
+		arg.UserID,
+		arg.Region,
+		arg.IntentID,
+		arg.SessionID,
+		arg.FactorID,
 	)
 	if err != nil {
 		return 0, err
@@ -620,7 +783,7 @@ func (q *Queries) GetAcceptedRecoveryAlertPayload(ctx context.Context, arg GetAc
 
 const getAccountSecurityState = `-- name: GetAccountSecurityState :one
 
-SELECT s.user_id, s.region, s.recovery_policy, s.policy_version, s.session_version, s.business_protected, s.updated_at FROM account_security_state s
+SELECT s.user_id, s.region, s.recovery_policy, s.policy_version, s.session_version, s.business_protected, s.updated_at, s.recovery_authenticator_enabled FROM account_security_state s
 JOIN users u ON u.id = s.user_id AND u.region = s.region
 WHERE s.user_id = $1 AND s.region = $2
 `
@@ -643,6 +806,7 @@ func (q *Queries) GetAccountSecurityState(ctx context.Context, arg GetAccountSec
 		&i.SessionVersion,
 		&i.BusinessProtected,
 		&i.UpdatedAt,
+		&i.RecoveryAuthenticatorEnabled,
 	)
 	return i, err
 }
@@ -670,16 +834,18 @@ const getBusinessRecoveryReady = `-- name: GetBusinessRecoveryReady :one
 SELECT EXISTS (
  SELECT 1 FROM business_recovery_eligibility e
  JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+ LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
  JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
  JOIN users u ON u.id=s.user_id AND u.region=s.region AND u.status='active'
  WHERE e.token_id=$1 AND e.client_id=$2 AND e.region=$3
-  AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now()
+  AND e.operation='record' AND e.expires_at>now() AND b.expires_at>now()
+  AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND h.decision_version=e.decision_version AND h.owner_eligible=e.owner_eligible))
   AND b.session_version=s.session_version AND s.business_protected
   AND (
    (s.recovery_policy='business_two_email' AND EXISTS (SELECT 1 FROM recovery_contacts p WHERE p.user_id=s.user_id AND p.region=s.region AND p.role='primary' AND p.active AND p.verified_at IS NOT NULL) AND EXISTS (SELECT 1 FROM recovery_contacts b WHERE b.user_id=s.user_id AND b.region=s.region AND b.role='backup' AND b.active AND b.verified_at IS NOT NULL))
    OR (SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')>=2
    OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
-   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type IN ('totp','recovery_code','hardware_key') AND NOT f.used)
+   OR (s.recovery_authenticator_enabled AND EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used))
   )
 )
 `
@@ -799,6 +965,51 @@ func (q *Queries) GetPendingRecoveryContact(ctx context.Context, arg GetPendingR
 	return i, err
 }
 
+const getRecoveryAuthenticatorRemovalState = `-- name: GetRecoveryAuthenticatorRemovalState :one
+SELECT s.recovery_policy, s.recovery_authenticator_enabled, s.business_protected,
+ EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used) AS has_active_factor,
+ EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL) AS has_primary,
+ EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL) AS has_saved_code,
+ COALESCE((s.recovery_policy='business_two_email'
+  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
+  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.verified_at IS NOT NULL)),false) AS has_two_email,
+ (SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey') >= 2 AS has_spare_passkey
+FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
+WHERE s.user_id=$1 AND s.region=$2
+`
+
+type GetRecoveryAuthenticatorRemovalStateParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+type GetRecoveryAuthenticatorRemovalStateRow struct {
+	RecoveryPolicy               string      `json:"recovery_policy"`
+	RecoveryAuthenticatorEnabled bool        `json:"recovery_authenticator_enabled"`
+	BusinessProtected            bool        `json:"business_protected"`
+	HasActiveFactor              bool        `json:"has_active_factor"`
+	HasPrimary                   bool        `json:"has_primary"`
+	HasSavedCode                 bool        `json:"has_saved_code"`
+	HasTwoEmail                  interface{} `json:"has_two_email"`
+	HasSparePasskey              bool        `json:"has_spare_passkey"`
+}
+
+func (q *Queries) GetRecoveryAuthenticatorRemovalState(ctx context.Context, arg GetRecoveryAuthenticatorRemovalStateParams) (GetRecoveryAuthenticatorRemovalStateRow, error) {
+	row := q.db.QueryRow(ctx, getRecoveryAuthenticatorRemovalState, arg.UserID, arg.Region)
+	var i GetRecoveryAuthenticatorRemovalStateRow
+	err := row.Scan(
+		&i.RecoveryPolicy,
+		&i.RecoveryAuthenticatorEnabled,
+		&i.BusinessProtected,
+		&i.HasActiveFactor,
+		&i.HasPrimary,
+		&i.HasSavedCode,
+		&i.HasTwoEmail,
+		&i.HasSparePasskey,
+	)
+	return i, err
+}
+
 const getRecoveryRequestForBrowser = `-- name: GetRecoveryRequestForBrowser :one
 SELECT r.id, r.user_id, r.region, r.browser_cookie_hash, r.policy_version, r.state, r.started_at, r.expires_at, r.verified_at, r.registration_expires_at, r.completed_at, r.canceled_at, r.registration_session_key, r.delivery_mode FROM recovery_requests r JOIN users u ON u.id=r.user_id AND u.region=r.region
 WHERE r.id=$1 AND r.region=$2 AND r.browser_cookie_hash=$3 AND r.expires_at>now()
@@ -866,6 +1077,36 @@ func (q *Queries) GetRecoveryRequestForCodeMail(ctx context.Context, arg GetReco
 	return i, err
 }
 
+const getStagedRecoverySettingsCodes = `-- name: GetStagedRecoverySettingsCodes :one
+SELECT staged_codes, change_hash FROM recovery_settings_intents
+WHERE id = $1 AND user_id = $2 AND region = $3
+  AND session_id = $4 AND consumed_at IS NOT NULL AND expires_at > now()
+`
+
+type GetStagedRecoverySettingsCodesParams struct {
+	ID        pgtype.UUID `json:"id"`
+	UserID    pgtype.UUID `json:"user_id"`
+	Region    string      `json:"region"`
+	SessionID string      `json:"session_id"`
+}
+
+type GetStagedRecoverySettingsCodesRow struct {
+	StagedCodes []byte `json:"staged_codes"`
+	ChangeHash  []byte `json:"change_hash"`
+}
+
+func (q *Queries) GetStagedRecoverySettingsCodes(ctx context.Context, arg GetStagedRecoverySettingsCodesParams) (GetStagedRecoverySettingsCodesRow, error) {
+	row := q.db.QueryRow(ctx, getStagedRecoverySettingsCodes,
+		arg.ID,
+		arg.UserID,
+		arg.Region,
+		arg.SessionID,
+	)
+	var i GetStagedRecoverySettingsCodesRow
+	err := row.Scan(&i.StagedCodes, &i.ChangeHash)
+	return i, err
+}
+
 const incrementPendingRecoveryContactAttempt = `-- name: IncrementPendingRecoveryContactAttempt :execrows
 UPDATE pending_recovery_contacts p SET attempts=attempts+1
 FROM users u WHERE p.id=$1 AND p.user_id=$2 AND p.region=$3
@@ -912,6 +1153,32 @@ func (q *Queries) InsertRecoverySettingsMail(ctx context.Context, arg InsertReco
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const isExpiredBusinessRecoveryApproval = `-- name: IsExpiredBusinessRecoveryApproval :one
+SELECT EXISTS (
+ SELECT 1 FROM business_recovery_eligibility e
+ JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+ LEFT JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
+ WHERE e.token_id=$1 AND e.client_id=$2 AND e.region=$3
+  AND e.operation='record' AND e.owner_eligible
+  AND (e.expires_at<=now() OR b.expires_at<=now() OR s.user_id IS NULL OR b.session_version<>s.session_version)
+)
+`
+
+type IsExpiredBusinessRecoveryApprovalParams struct {
+	TokenID  string `json:"token_id"`
+	ClientID string `json:"client_id"`
+	Region   string `json:"region"`
+}
+
+// A stale approval may be acknowledged as terminal during deny-only cleanup.
+// Unknown tokens and live bindings deliberately return false.
+func (q *Queries) IsExpiredBusinessRecoveryApproval(ctx context.Context, arg IsExpiredBusinessRecoveryApprovalParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isExpiredBusinessRecoveryApproval, arg.TokenID, arg.ClientID, arg.Region)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const listActiveRecoveryContacts = `-- name: ListActiveRecoveryContacts :many
@@ -1022,7 +1289,7 @@ func (q *Queries) ListRecoveryRequestContacts(ctx context.Context, arg ListRecov
 }
 
 const lockRecoveryAccount = `-- name: LockRecoveryAccount :one
-SELECT s.user_id, s.region, s.recovery_policy, s.policy_version, s.session_version, s.business_protected, s.updated_at FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
+SELECT s.user_id, s.region, s.recovery_policy, s.policy_version, s.session_version, s.business_protected, s.updated_at, s.recovery_authenticator_enabled FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
 WHERE s.user_id=$1 AND s.region=$2 FOR UPDATE OF s
 `
 
@@ -1042,6 +1309,7 @@ func (q *Queries) LockRecoveryAccount(ctx context.Context, arg LockRecoveryAccou
 		&i.SessionVersion,
 		&i.BusinessProtected,
 		&i.UpdatedAt,
+		&i.RecoveryAuthenticatorEnabled,
 	)
 	return i, err
 }
@@ -1080,7 +1348,7 @@ func (q *Queries) LockRecoveryRequest(ctx context.Context, arg LockRecoveryReque
 }
 
 const lockRecoverySettingsIntent = `-- name: LockRecoverySettingsIntent :one
-SELECT i.id, i.user_id, i.region, i.session_id, i.webauthn_session_hash, i.pending_contact_id, i.change_hash, i.owner_eligible, i.expires_at, i.consumed_at, i.created_at FROM recovery_settings_intents i JOIN users u ON u.id=i.user_id AND u.region=i.region
+SELECT i.id, i.user_id, i.region, i.session_id, i.webauthn_session_hash, i.pending_contact_id, i.change_hash, i.owner_eligible, i.expires_at, i.consumed_at, i.created_at, i.factor_id, i.staged_codes FROM recovery_settings_intents i JOIN users u ON u.id=i.user_id AND u.region=i.region
 WHERE i.id=$1 AND i.user_id=$2 AND i.region=$3
  AND i.session_id=$4 AND i.expires_at>now() AND i.consumed_at IS NULL FOR UPDATE OF i
 `
@@ -1112,6 +1380,8 @@ func (q *Queries) LockRecoverySettingsIntent(ctx context.Context, arg LockRecove
 		&i.ExpiresAt,
 		&i.ConsumedAt,
 		&i.CreatedAt,
+		&i.FactorID,
+		&i.StagedCodes,
 	)
 	return i, err
 }
@@ -1277,10 +1547,7 @@ SELECT b.user_id,b.region,b.client_id,b.token_id,$1,b.expires_at
 FROM account_token_bindings b JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
 WHERE b.token_id=$2 AND b.client_id=$3 AND b.region=$4
  AND b.expires_at>now() AND b.session_version=s.session_version
-ON CONFLICT(region,token_id) DO UPDATE SET owner_eligible=EXCLUDED.owner_eligible
-WHERE business_recovery_eligibility.user_id=EXCLUDED.user_id
- AND business_recovery_eligibility.client_id=EXCLUDED.client_id
- AND business_recovery_eligibility.owner_eligible=EXCLUDED.owner_eligible
+ON CONFLICT(region,token_id) DO NOTHING
 `
 
 type RecordBusinessRecoveryEligibilityParams struct {
@@ -1325,6 +1592,81 @@ func (q *Queries) RecordRecoveryAuditEvent(ctx context.Context, arg RecordRecove
 		arg.Region,
 	)
 	return err
+}
+
+const recordVersionedBusinessRecoveryDecision = `-- name: RecordVersionedBusinessRecoveryDecision :one
+WITH binding AS MATERIALIZED (
+ SELECT b.user_id,b.region,b.client_id,b.token_id,b.expires_at
+ FROM account_token_bindings b JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
+ JOIN users u ON u.id=b.user_id AND u.region=b.region AND u.status='active'
+ WHERE b.token_id=$1 AND b.client_id=$2 AND b.region=$3
+  AND b.expires_at>now() AND b.session_version=s.session_version
+ FOR UPDATE OF s
+), decision AS (
+ INSERT INTO business_recovery_eligibility(user_id,region,client_id,token_id,owner_eligible,expires_at,operation,decision_version)
+ SELECT b.user_id,b.region,b.client_id,b.token_id,$4,b.expires_at,'record',$5
+ FROM binding b
+ WHERE $6::text='record'
+  AND NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
+   WHERE h.user_id=b.user_id AND h.region=b.region AND h.client_id=b.client_id
+    AND h.decision_version>=$5)
+ ON CONFLICT(region,token_id) DO NOTHING
+ RETURNING user_id,region,client_id,token_id,owner_eligible,operation,decision_version
+), known AS (
+ SELECT d.user_id,d.region,d.client_id,d.token_id,d.owner_eligible,d.operation,d.decision_version
+ FROM decision d
+ UNION ALL
+ SELECT e.user_id,e.region,e.client_id,e.token_id,e.owner_eligible,e.operation,e.decision_version
+ FROM business_recovery_eligibility e JOIN binding b USING(user_id,region,client_id,token_id)
+ WHERE e.operation=$6 AND e.owner_eligible=$4
+  AND e.decision_version=$5
+  AND NOT EXISTS (SELECT 1 FROM decision)
+ UNION ALL
+ -- Withdrawal is represented only by the ordered head. Reuse the token-bound
+ -- immutable approval as authority, but never overwrite or replace that row.
+ SELECT e.user_id,e.region,e.client_id,e.token_id,false,'invalidate',$5::bigint
+ FROM business_recovery_eligibility e JOIN binding b USING(user_id,region,client_id,token_id)
+ WHERE $6::text='invalidate' AND NOT $4::boolean
+  AND e.operation='record' AND e.owner_eligible AND e.decision_version IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
+   WHERE h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+    AND h.decision_version>$5)
+), accepted AS (
+ INSERT INTO business_recovery_decision_heads(user_id,region,client_id,decision_version,token_id,owner_eligible)
+ SELECT user_id,region,client_id,decision_version,token_id,owner_eligible FROM known
+ ON CONFLICT(user_id,region,client_id) DO UPDATE SET decision_version=EXCLUDED.decision_version,
+  token_id=EXCLUDED.token_id,owner_eligible=EXCLUDED.owner_eligible,updated_at=now()
+ WHERE business_recovery_decision_heads.decision_version < EXCLUDED.decision_version
+ RETURNING decision_version
+)
+SELECT EXISTS(SELECT 1 FROM accepted) OR EXISTS (
+ SELECT 1 FROM known k JOIN business_recovery_decision_heads h USING(user_id,region,client_id)
+ WHERE h.decision_version=k.decision_version AND h.token_id=k.token_id
+  AND h.owner_eligible=k.owner_eligible
+) AS accepted
+`
+
+type RecordVersionedBusinessRecoveryDecisionParams struct {
+	TokenID         string `json:"token_id"`
+	ClientID        string `json:"client_id"`
+	Region          string `json:"region"`
+	OwnerEligible   bool   `json:"owner_eligible"`
+	DecisionVersion *int64 `json:"decision_version"`
+	Operation       string `json:"operation"`
+}
+
+func (q *Queries) RecordVersionedBusinessRecoveryDecision(ctx context.Context, arg RecordVersionedBusinessRecoveryDecisionParams) (*bool, error) {
+	row := q.db.QueryRow(ctx, recordVersionedBusinessRecoveryDecision,
+		arg.TokenID,
+		arg.ClientID,
+		arg.Region,
+		arg.OwnerEligible,
+		arg.DecisionVersion,
+		arg.Operation,
+	)
+	var accepted *bool
+	err := row.Scan(&accepted)
+	return accepted, err
 }
 
 const setRecoveryCancellationToken = `-- name: SetRecoveryCancellationToken :execrows
@@ -1373,6 +1715,35 @@ type SetRecoveryMailPayloadParams struct {
 
 func (q *Queries) SetRecoveryMailPayload(ctx context.Context, arg SetRecoveryMailPayloadParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setRecoveryMailPayload, arg.PayloadEncrypted, arg.ID, arg.Region)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const stageRecoverySettingsCodes = `-- name: StageRecoverySettingsCodes :execrows
+UPDATE recovery_settings_intents
+SET staged_codes = $1::jsonb
+WHERE id = $2 AND user_id = $3 AND region = $4
+  AND session_id = $5 AND consumed_at IS NULL AND expires_at > now()
+`
+
+type StageRecoverySettingsCodesParams struct {
+	StagedCodes []byte      `json:"staged_codes"`
+	ID          pgtype.UUID `json:"id"`
+	UserID      pgtype.UUID `json:"user_id"`
+	Region      string      `json:"region"`
+	SessionID   string      `json:"session_id"`
+}
+
+func (q *Queries) StageRecoverySettingsCodes(ctx context.Context, arg StageRecoverySettingsCodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, stageRecoverySettingsCodes,
+		arg.StagedCodes,
+		arg.ID,
+		arg.UserID,
+		arg.Region,
+		arg.SessionID,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -1441,7 +1812,7 @@ FROM users u WHERE u.id = $3 AND u.region = $4
 ON CONFLICT (user_id) DO UPDATE SET recovery_policy = EXCLUDED.recovery_policy,
  policy_version = account_security_state.policy_version + 1,
  business_protected = EXCLUDED.business_protected, updated_at = now()
-RETURNING user_id, region, recovery_policy, policy_version, session_version, business_protected, updated_at
+RETURNING user_id, region, recovery_policy, policy_version, session_version, business_protected, updated_at, recovery_authenticator_enabled
 `
 
 type UpsertAccountSecurityStateParams struct {
@@ -1467,6 +1838,7 @@ func (q *Queries) UpsertAccountSecurityState(ctx context.Context, arg UpsertAcco
 		&i.SessionVersion,
 		&i.BusinessProtected,
 		&i.UpdatedAt,
+		&i.RecoveryAuthenticatorEnabled,
 	)
 	return i, err
 }

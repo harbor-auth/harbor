@@ -25,8 +25,8 @@ ORDER BY created_at;
 -- This is the core fail-closed operation: a code can only be consumed once.
 UPDATE recovery_codes
 SET used_at = now()
-WHERE id = $1
-  AND used_at IS NULL
+WHERE recovery_codes.id = $1
+  AND recovery_codes.used_at IS NULL
 RETURNING *;
 
 -- name: CountUnusedCodes :one

@@ -14,8 +14,8 @@ import (
 const consumeRecoveryCode = `-- name: ConsumeRecoveryCode :one
 UPDATE recovery_codes
 SET used_at = now()
-WHERE id = $1
-  AND used_at IS NULL
+WHERE recovery_codes.id = $1
+  AND recovery_codes.used_at IS NULL
 RETURNING id, user_id, code_hash, salt, used_at, created_at
 `
 

@@ -400,7 +400,10 @@ paths:
         Authenticated confidential business-client assertion for a verified
         access token. The assertion is bound to the token's current regional
         account version and cannot change account recovery policy or grant
-        business access.
+        business access. Versioned record operations may explicitly record
+        either owner eligibility value. A newer false decision supersedes
+        earlier setup approval. Invalidation is deny-only and cannot create
+        approval.
       security:
         - basicAuth: []
       requestBody:
@@ -411,9 +414,18 @@ paths:
               $ref: "#/components/schemas/BusinessRecoveryEligibilityRequest"
       responses:
         "204":
-          description: Eligibility recorded for the verified token.
+          description: The authenticated decision was recorded or its identical retry was acknowledged.
         "400":
           description: Invalid or stale token request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthError"
+        "410":
+          description: >-
+            A structurally valid deny-only invalidation was authenticated, but
+            its previously recorded owner approval became inactive before the
+            invalidation could be stored. No live approval remains to withdraw.
           content:
             application/json:
               schema:
@@ -1133,6 +1145,15 @@ components:
         owner_eligible:
           type: boolean
           description: Server-side owner or confirmed onboarding result from the authenticated business client.
+        operation:
+          type: string
+          enum: [record, invalidate]
+          description: Omit only for legacy staged-rollout requests. Invalidation must set owner_eligible to false.
+        decision_version:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Positive account and client ordered version. Required for invalidate and for versioned record operations.
     IntrospectResponse:
       type: object
       description: >-

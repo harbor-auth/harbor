@@ -78,6 +78,18 @@ WHERE r.region=sqlc.arg(region) AND rc.cancellation_token_hash=sqlc.arg(token_ha
 SELECT s.* FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
 WHERE s.user_id=$1 AND s.region=$2 FOR UPDATE OF s;
 
+-- name: GetRecoveryAuthenticatorRemovalState :one
+SELECT s.recovery_policy, s.recovery_authenticator_enabled, s.business_protected,
+ EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used) AS has_active_factor,
+ EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL) AS has_primary,
+ EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL) AS has_saved_code,
+ COALESCE((s.recovery_policy='business_two_email'
+  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
+  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.verified_at IS NOT NULL)),false) AS has_two_email,
+ (SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey') >= 2 AS has_spare_passkey
+FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
+WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region);
+
 -- name: MarkRecoveryRequestVerified :execrows
 UPDATE recovery_requests r SET state='verified', verified_at=now(),
  registration_expires_at=LEAST(r.expires_at, sqlc.arg(registration_expires_at))
@@ -233,8 +245,9 @@ RETURNING attempts;
 INSERT INTO recovery_totp_steps(user_id,region,factor_id,time_step)
 SELECT u.id,u.region,f.id,sqlc.arg(time_step)
 FROM users u JOIN mfa_factors f ON f.user_id=u.id AND f.region=u.region
+JOIN account_security_state s ON s.user_id=u.id AND s.region=u.region
 WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region)
- AND f.id=sqlc.arg(factor_id) AND f.type='totp'
+ AND f.id=sqlc.arg(factor_id) AND f.type='totp' AND f.used AND s.recovery_authenticator_enabled
 ON CONFLICT DO NOTHING;
 
 -- name: BindAccountToken :execrows
@@ -258,10 +271,58 @@ SELECT b.user_id,b.region,b.client_id,b.token_id,sqlc.arg(owner_eligible),b.expi
 FROM account_token_bindings b JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
 WHERE b.token_id=sqlc.arg(token_id) AND b.client_id=sqlc.arg(client_id) AND b.region=sqlc.arg(region)
  AND b.expires_at>now() AND b.session_version=s.session_version
-ON CONFLICT(region,token_id) DO UPDATE SET owner_eligible=EXCLUDED.owner_eligible
-WHERE business_recovery_eligibility.user_id=EXCLUDED.user_id
- AND business_recovery_eligibility.client_id=EXCLUDED.client_id
- AND business_recovery_eligibility.owner_eligible=EXCLUDED.owner_eligible;
+ON CONFLICT(region,token_id) DO NOTHING;
+
+-- name: RecordVersionedBusinessRecoveryDecision :one
+WITH binding AS MATERIALIZED (
+ SELECT b.user_id,b.region,b.client_id,b.token_id,b.expires_at
+ FROM account_token_bindings b JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
+ JOIN users u ON u.id=b.user_id AND u.region=b.region AND u.status='active'
+ WHERE b.token_id=sqlc.arg(token_id) AND b.client_id=sqlc.arg(client_id) AND b.region=sqlc.arg(region)
+  AND b.expires_at>now() AND b.session_version=s.session_version
+ FOR UPDATE OF s
+), decision AS (
+ INSERT INTO business_recovery_eligibility(user_id,region,client_id,token_id,owner_eligible,expires_at,operation,decision_version)
+ SELECT b.user_id,b.region,b.client_id,b.token_id,sqlc.arg(owner_eligible),b.expires_at,'record',sqlc.arg(decision_version)
+ FROM binding b
+ WHERE sqlc.arg(operation)::text='record'
+  AND NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
+   WHERE h.user_id=b.user_id AND h.region=b.region AND h.client_id=b.client_id
+    AND h.decision_version>=sqlc.arg(decision_version))
+ ON CONFLICT(region,token_id) DO NOTHING
+ RETURNING user_id,region,client_id,token_id,owner_eligible,operation,decision_version
+), known AS (
+ SELECT d.user_id,d.region,d.client_id,d.token_id,d.owner_eligible,d.operation,d.decision_version
+ FROM decision d
+ UNION ALL
+ SELECT e.user_id,e.region,e.client_id,e.token_id,e.owner_eligible,e.operation,e.decision_version
+ FROM business_recovery_eligibility e JOIN binding b USING(user_id,region,client_id,token_id)
+ WHERE e.operation=sqlc.arg(operation) AND e.owner_eligible=sqlc.arg(owner_eligible)
+  AND e.decision_version=sqlc.arg(decision_version)
+  AND NOT EXISTS (SELECT 1 FROM decision)
+ UNION ALL
+ -- Withdrawal is represented only by the ordered head. Reuse the token-bound
+ -- immutable approval as authority, but never overwrite or replace that row.
+ SELECT e.user_id,e.region,e.client_id,e.token_id,false,'invalidate',sqlc.arg(decision_version)::bigint
+ FROM business_recovery_eligibility e JOIN binding b USING(user_id,region,client_id,token_id)
+ WHERE sqlc.arg(operation)::text='invalidate' AND NOT sqlc.arg(owner_eligible)::boolean
+  AND e.operation='record' AND e.owner_eligible AND e.decision_version IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
+   WHERE h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+    AND h.decision_version>sqlc.arg(decision_version))
+), accepted AS (
+ INSERT INTO business_recovery_decision_heads(user_id,region,client_id,decision_version,token_id,owner_eligible)
+ SELECT user_id,region,client_id,decision_version,token_id,owner_eligible FROM known
+ ON CONFLICT(user_id,region,client_id) DO UPDATE SET decision_version=EXCLUDED.decision_version,
+  token_id=EXCLUDED.token_id,owner_eligible=EXCLUDED.owner_eligible,updated_at=now()
+ WHERE business_recovery_decision_heads.decision_version < EXCLUDED.decision_version
+ RETURNING decision_version
+)
+SELECT EXISTS(SELECT 1 FROM accepted) OR EXISTS (
+ SELECT 1 FROM known k JOIN business_recovery_decision_heads h USING(user_id,region,client_id)
+ WHERE h.decision_version=k.decision_version AND h.token_id=k.token_id
+  AND h.owner_eligible=k.owner_eligible
+) AS accepted;
 
 -- name: CreatePendingRecoveryContact :one
 INSERT INTO pending_recovery_contacts(id,user_id,region,address_hash,address_encrypted,code_verifier,expires_at)
@@ -270,7 +331,7 @@ FROM users u JOIN account_security_state s ON s.user_id=u.id AND s.region=u.regi
 WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active'
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=u.id AND c.region=u.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
 ON CONFLICT(user_id,region) DO UPDATE SET id=EXCLUDED.id,address_hash=EXCLUDED.address_hash,address_encrypted=EXCLUDED.address_encrypted,
- code_verifier=EXCLUDED.code_verifier,expires_at=EXCLUDED.expires_at,attempts=0,created_at=now()
+ code_verifier=EXCLUDED.code_verifier,expires_at=EXCLUDED.expires_at,verified_at=NULL,attempts=0,created_at=now()
 RETURNING *;
 
 -- name: GetPendingRecoveryContact :one
@@ -301,8 +362,8 @@ FROM users u WHERE p.id=sqlc.arg(id) AND p.user_id=sqlc.arg(user_id) AND p.regio
  AND p.expires_at>now() AND p.attempts<5 AND u.id=p.user_id AND u.region=p.region;
 
 -- name: CreateRecoverySettingsIntent :exec
-INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,pending_contact_id,change_hash,owner_eligible,expires_at)
-SELECT sqlc.arg(id),u.id,u.region,sqlc.arg(session_id),sqlc.arg(webauthn_session_hash),sqlc.narg(pending_contact_id),sqlc.arg(change_hash),sqlc.arg(owner_eligible),sqlc.arg(expires_at)
+INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,pending_contact_id,factor_id,change_hash,owner_eligible,expires_at)
+SELECT sqlc.arg(id),u.id,u.region,sqlc.arg(session_id),sqlc.arg(webauthn_session_hash),sqlc.narg(pending_contact_id),sqlc.narg(factor_id),sqlc.arg(change_hash),sqlc.arg(owner_eligible),sqlc.arg(expires_at)
 FROM users u WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active';
 
 -- name: LockRecoverySettingsIntent :one
@@ -326,13 +387,57 @@ WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region) AND u.id=s.user_
  AND s.recovery_policy<>'business_two_email'
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.verified_at IS NOT NULL)
- AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.address_hash=i.change_hash)
  AND EXISTS (SELECT 1 FROM business_recovery_eligibility e JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
-  WHERE e.user_id=s.user_id AND e.region=s.region AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version);
+  LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND b.expires_at>now() AND b.session_version=s.session_version
+   AND e.expires_at>now() AND e.operation='record' AND e.owner_eligible
+   AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND h.owner_eligible AND h.decision_version=e.decision_version)));
+
+-- Enabling an already-confirmed factor is a recovery policy change. Keep the
+-- business delayed two-email policy intact while making mixed proof paths
+-- immediately available. Personal accounts move from email-only to protected.
+-- The account lock is held by the caller and the passkey intent is consumed in
+-- the same transaction.
+-- name: EnableRecoveryAuthenticator :execrows
+UPDATE account_security_state s SET
+ recovery_policy=CASE WHEN s.business_protected THEN s.recovery_policy ELSE 'protected' END,
+ recovery_authenticator_enabled=true,
+ business_protected=s.business_protected OR EXISTS (
+  SELECT 1 FROM business_recovery_eligibility e JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND e.operation='record' AND NOT e.owner_eligible
+   AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version
+   AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND NOT h.owner_eligible AND h.decision_version=e.decision_version))
+   AND ((SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')>=2
+    OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL))
+ ),
+ policy_version=s.policy_version+1,session_version=s.session_version+1,updated_at=now()
+FROM users u,recovery_settings_intents i
+WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region) AND u.id=s.user_id AND u.region=s.region
+ AND i.id=sqlc.arg(intent_id) AND i.user_id=s.user_id AND i.region=s.region
+ AND i.session_id=sqlc.arg(session_id) AND i.expires_at>now() AND i.consumed_at IS NULL AND NOT i.owner_eligible
+ AND i.factor_id=sqlc.arg(factor_id)
+ AND EXISTS (SELECT 1 FROM mfa_factors f WHERE f.id=sqlc.arg(factor_id) AND f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used);
 
 -- name: CancelPendingRecoveryForSettings :execrows
 UPDATE recovery_requests SET state='canceled',canceled_at=now()
 WHERE user_id=sqlc.arg(user_id) AND region=sqlc.arg(region) AND state IN ('pending','verified');
+
+-- name: DisableRecoveryAuthenticatorAfterMFARemoval :execrows
+UPDATE account_security_state s
+SET recovery_authenticator_enabled=false,
+    policy_version=policy_version+1,
+    session_version=session_version+1,
+    updated_at=now()
+FROM users u
+WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region)
+  AND u.id=s.user_id AND u.region=s.region
+  AND s.recovery_authenticator_enabled;
+
+-- name: AdvanceRecoveryCodesVersion :execrows
+UPDATE account_security_state
+SET policy_version=policy_version+1,session_version=session_version+1,updated_at=now()
+WHERE user_id=sqlc.arg(user_id) AND region=sqlc.arg(region);
 
 -- name: InsertRecoverySettingsMail :execrows
 INSERT INTO recovery_mail_deliveries(id,user_id,region,message_kind,idempotency_key,payload_encrypted)
@@ -352,17 +457,31 @@ WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active'
 SELECT EXISTS (
  SELECT 1 FROM business_recovery_eligibility e
  JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+ LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
  JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
  JOIN users u ON u.id=s.user_id AND u.region=s.region AND u.status='active'
  WHERE e.token_id=sqlc.arg(token_id) AND e.client_id=sqlc.arg(client_id) AND e.region=sqlc.arg(region)
-  AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now()
+  AND e.operation='record' AND e.expires_at>now() AND b.expires_at>now()
+  AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND h.decision_version=e.decision_version AND h.owner_eligible=e.owner_eligible))
   AND b.session_version=s.session_version AND s.business_protected
   AND (
    (s.recovery_policy='business_two_email' AND EXISTS (SELECT 1 FROM recovery_contacts p WHERE p.user_id=s.user_id AND p.region=s.region AND p.role='primary' AND p.active AND p.verified_at IS NOT NULL) AND EXISTS (SELECT 1 FROM recovery_contacts b WHERE b.user_id=s.user_id AND b.region=s.region AND b.role='backup' AND b.active AND b.verified_at IS NOT NULL))
    OR (SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')>=2
    OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
-   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type IN ('totp','recovery_code','hardware_key') AND NOT f.used)
+   OR (s.recovery_authenticator_enabled AND EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used))
   )
+);
+
+-- name: IsExpiredBusinessRecoveryApproval :one
+-- A stale approval may be acknowledged as terminal during deny-only cleanup.
+-- Unknown tokens and live bindings deliberately return false.
+SELECT EXISTS (
+ SELECT 1 FROM business_recovery_eligibility e
+ JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+ LEFT JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
+ WHERE e.token_id=sqlc.arg(token_id) AND e.client_id=sqlc.arg(client_id) AND e.region=sqlc.arg(region)
+  AND e.operation='record' AND e.owner_eligible
+  AND (e.expires_at<=now() OR b.expires_at<=now() OR s.user_id IS NULL OR b.session_version<>s.session_version)
 );
 
 -- name: EnsureAccountSecurityState :exec
@@ -370,3 +489,37 @@ INSERT INTO account_security_state (user_id, region, recovery_policy, policy_ver
 SELECT u.id, u.region, 'email', 1, 1, false FROM users u
 WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region)
 ON CONFLICT(user_id) DO NOTHING;
+
+-- name: StageRecoverySettingsCodes :execrows
+UPDATE recovery_settings_intents
+SET staged_codes = sqlc.arg(staged_codes)::jsonb
+WHERE id = sqlc.arg(id) AND user_id = sqlc.arg(user_id) AND region = sqlc.arg(region)
+  AND session_id = sqlc.arg(session_id) AND consumed_at IS NULL AND expires_at > now();
+
+-- name: GetStagedRecoverySettingsCodes :one
+SELECT staged_codes, change_hash FROM recovery_settings_intents
+WHERE id = sqlc.arg(id) AND user_id = sqlc.arg(user_id) AND region = sqlc.arg(region)
+  AND session_id = sqlc.arg(session_id) AND consumed_at IS NOT NULL AND expires_at > now();
+
+-- name: ClearStagedRecoverySettingsCodes :execrows
+UPDATE recovery_settings_intents SET staged_codes = '[]'::jsonb
+WHERE id = sqlc.arg(id) AND user_id = sqlc.arg(user_id) AND region = sqlc.arg(region)
+  AND session_id = sqlc.arg(session_id) AND consumed_at IS NOT NULL AND expires_at > now();
+
+-- Confirmed saved codes can satisfy a current non-owner Cloud protection
+-- decision. This deliberately does not enable owner two-email recovery.
+-- name: EnableBusinessProtectionFromRecoveryCodes :execrows
+UPDATE account_security_state s SET recovery_policy='protected', business_protected=true
+FROM recovery_settings_intents i
+WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region)
+ AND i.id=sqlc.arg(intent_id) AND i.user_id=s.user_id AND i.region=s.region
+ AND i.session_id=sqlc.arg(session_id) AND i.expires_at>now() AND i.consumed_at IS NOT NULL
+ AND EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
+ AND EXISTS (
+  SELECT 1 FROM business_recovery_eligibility e
+  JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  LEFT JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+  WHERE e.user_id=s.user_id AND e.region=s.region AND e.operation='record' AND NOT e.owner_eligible
+   AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version
+   AND ((h.user_id IS NULL AND e.decision_version IS NULL) OR (h.token_id=e.token_id AND NOT h.owner_eligible AND h.decision_version=e.decision_version))
+ );

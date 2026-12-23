@@ -4,7 +4,7 @@ status: draft
 design_refs: [§3.5, §4, §7.2, §11.1, §11.5, §11.7, §11.6]
 targets: [db/migrations/, internal/identity/, internal/webauthn/, internal/mgmtapi/, internal/mfa/, internal/signup/, internal/bff/, internal/oidc/, internal/oidcapi/, web/templates/, api/openapi/]
 promoted_to: null
-openspec: changes/passkey-recovery-and-owner-protection-er0w0q87
+openspec: changes/user-account-recovery
 created: 2026-07-22
 ---
 
@@ -36,11 +36,11 @@ never qualify for immediate recovery. A business owner can also choose
 delayed recovery using both verified inboxes. A single inbox is never enough
 for a business identity.
 
-Show the valid combinations on opt-in. Enabling an app or account codes
-for recovery switches a personal user to protected recovery after explicit
-confirmation. Ask before using an existing MFA app for recovery.
-Keep step-up fallback codes
-separate. Only active local accounts with an explicit policy qualify.
+Show the valid combinations on opt-in. App enrollment and generating saved
+codes are separate from enabling them for account recovery. A personal
+user explicitly enables protected recovery after confirming a usable pair.
+Offer this choice for an already active authenticator as well. Keep
+step-up fallback codes separate. Only active local accounts qualify.
 Missing data and loss of a method never relax the policy. Federated users
 recover with their provider.
 
@@ -52,26 +52,34 @@ membership or returning to a tenant. The registered business client
 triggers setup in Core. Once enabled, protection follows the person through
 every entry point, including personal sign-in.
 
-1. Explain the policy and request a fresh passkey assertion. After signup,
+1. Let a currently authenticated Cloud account without a membership save
+   an organization draft and verify its business contact email without
+   creating a tenant. Cloud confirms owner eligibility only for a verified
+   contact matching an unfinished draft or a current owner membership.
+   If the current token already records ineligibility, start a fresh
+   OIDC login and record the new decision on the new token.
+2. In Core, explain the policy and request a fresh passkey assertion. After signup,
    start normal sign-in before enrolling an authenticator app. The initial
    signup session cannot enroll it.
-2. Verify the primary email and ask for a backup. Offer a spare passkey
+3. Verify the primary email and ask for a backup. Offer a spare passkey
    or offline codes. **Business owners can also choose a second verified
    email.** Show **Use both emails for recovery** and explain that
    losing either inbox disables this option. Recommend separate inboxes
    that do not forward to each other. Only enable it by explicit choice
    during Cloud owner setup or later in Security with a fresh passkey check.
-3. When two emails are the only backup, offer **Add an authenticator app**
+4. When two emails are the only backup, offer **Add an authenticator app**
    with **Maybe later** at setup and after recovery. Explain that the app
    plus either inbox skips the wait. Offer a spare key and saved codes in
    Security. Skipping continues normal sign-in. Adding another method leaves
    the two-email option available unless the owner turns it off.
-4. On explicit confirmation persist the business requirement, invalidate
-   pending recovery, advance the session version and require fresh
-   authentication for Cloud. Enforce the requirement on every API
-   and settings route. Disconnecting Cloud cannot
+5. On explicit confirmation persist the business requirement, advance the
+   policy and session versions, and invalidate pending and verified
+   recovery requests. Start fresh Cloud OIDC, replace both portal cookies,
+   and resume the saved signup for the same account. Cloud records consent
+   and creates exactly one organization only after current Core readiness.
+   Disconnecting Cloud cannot
    clear it. Explain that the first release has no self-service downgrade.
-5. Require a tested replacement before removing the last qualifying backup.
+6. Require a tested replacement before removing the last qualifying backup.
    If recovery or code exhaustion leaves no qualifying backup, keep protection
    in place. After signing in, repair setup in Security before returning to
    Cloud. A sole owner with neither a working key nor two proofs can be
@@ -83,10 +91,21 @@ Require a fresh passkey check bound to each settings change, including
 passkey removal, code rotation and changes to email, policy or factors.
 Verify new addresses before activation, notify the previous contacts and
 invalidate affected requests atomically. Enroll the app by scanning its QR
-code and confirming a fresh code.
+code and confirming a fresh code. Before enabling that active factor for
+recovery, check a fresh passkey and bind the consent to the factor and the
+policy change. Advance the policy and session versions in the same account
+transaction that retires in-flight requests. After personal protected
+recovery is enabled, email alone cannot replace a passkey. On an owner
+account, adding the app keeps delayed two-email recovery available. Apply
+the same policy checks when removing a factor. Pending factors, stale address
+verifications and step-up backup codes cannot qualify as recovery backups.
 
-Personal users can skip saved codes at signup and create or replace them
-later in Security. Show a new set once, ask the user to re-enter one code,
+At personal signup, finish enrollment without generating codes if the user
+skips and has a verified email policy. Preserve the signup session scope
+checks, refresh only that session, and honor its validated continuation.
+A recovery session cannot use signup completion. Generate codes only on a
+deliberate request, including later in Security with a fresh passkey.
+Show a new set once, ask the user to re-enter one code,
 consume that code and activate the remaining codes while retiring the old
 set atomically. Keep the old set usable if confirmation fails. Store only
 salted hashes. Never email passkeys or saved codes. Issue several usable
@@ -94,7 +113,9 @@ codes, warn when one remains and offer replacement after use.
 
 Offer one optional backup recovery email, distinct from the primary address.
 Require a fresh passkey assertion and confirmation at the new address before
-enabling it. The user enters their Harbor account email and, if using the
+enabling it. When a pending address changes, discard its verification;
+the new destination must pass its own challenge before it becomes active.
+The user enters their Harbor account email and, if using the
 backup, the backup address they can access. Knowing the account email is
 enough to identify it for this request even if that inbox is unavailable.
 Never display the other address to an unauthenticated requester. Send
@@ -218,16 +239,37 @@ Use the same wire contract in both repositories. After a verified OIDC
 callback, the confidential business client sends a form-encoded
 `POST /business/recovery/eligibility` to Core with HTTP Basic client
 authentication, the matching access `token` and `owner_eligible` (true or
-false). Return 204 on success. Derive eligibility server-side from current
-ownership or confirmed new owner onboarding without an existing membership.
-Bind it to that token's verified identity and client. Make retries idempotent.
+false). Require 204 before proceeding. Derive eligibility server-side from
+current ownership or a verified, matching and unfinished signup draft
+without any existing membership. Recompute it on each callback, including
+when contact verification was already satisfied. Keep eligibility immutable
+per access token and make retries of the same decision idempotent. A changed
+decision requires a fresh OIDC token. Only the latest applicable Cloud
+decision for the account can authorize owner setup. A newer denial or
+explicit invalidation supersedes an earlier approval without rewriting
+the token record or downgrading recovery already enabled. Cloud invalidates
+setup eligibility when the verified draft or qualifying ownership stops
+matching. Reuse the authenticated eligibility endpoint for a deny-only
+invalidation of the previous approval using its bound token. This does not
+require a browser login. Expired or stale approvals are already ineffective.
+Cloud sends a per-account decision version on both approval and withdrawal.
+It keeps the earlier bound token encrypted until the approval expires so
+logout cannot prevent withdrawal. Core enforces version order so a delayed
+callback cannot restore an earlier approval. Block signup
+completion while an invalidation is pending and reconcile failed requests.
+Core rechecks eligibility when applying the settings change under the
+account lock.
 This records setup eligibility only. It cannot grant access, enable recovery,
 change contacts or override an existing policy. Require a fresh passkey
 and explicit confirmation in Core's `GET /security/recovery` settings flow.
 Start a fresh portal login after setup. Authenticated `POST /introspect`
 returns `active`, `client_id`, `sub`, `exp` and boolean `business_ready` for
-active business tokens. A valid but unready user can complete setup. Reject
-stale or missing bindings. Check readiness and membership separately.
+active business tokens. Check active status, freshness, issuer, client,
+and the bound subject before using readiness. Explicit false allows only
+draft, contact verification and recovery setup for a legitimate new owner,
+or security repair for an existing account. Reject missing readiness and
+stale or mismatched bindings. Require true before consent or tenant creation
+and continue checking current membership independently.
 
 Extend [token introspection](../../internal/oidc/introspect.go) for the
 registered confidential business client. Bind its access token to the
@@ -237,9 +279,13 @@ stale version, missing binding, revoked token, wrong client or unavailable
 state. Only for a valid business token, return a `business_ready` boolean
 reflecting both enforced protection and a usable backup. An owner with
 two-email recovery enabled and both addresses verified qualifies even
-after skipping the optional prompt. Cloud confirms owner eligibility
-during owner setup or from current ownership through its authenticated
-integration. Never infer it from a browser field. Expose no factor
+after skipping the optional prompt. Only count backups the active policy
+can use. Owner-only setup eligibility and readiness for an authorized
+non-owner are separate checks. Preserve existing Admin access when Core
+confirms qualifying protection and Cloud confirms current membership.
+An unready Admin may set up qualifying non-owner protection with a tested
+spare or confirmed saved set and return after fresh sign-in. Never record
+an Admin as Owner to make readiness pass. Expose no factor
 details or global identifier.
 
 The business client checks subject, membership and readiness for every
@@ -276,42 +322,42 @@ services support the contract.
 - [ ] Run strict OpenSpec validation, repository checks, recovery integration
       tests and end-to-end tests before release.
 
-Before activation the release owner must rehearse the full two-service
-journey including mail delivery, fresh return to the same tenant, rollback
-and session rejection. With recovery paused, protect existing test owners
-using their original keys before enabling recovery. These are rollout
-checks separate from implementation acceptance.
+For the follow-up release, reproduce the production smoke failures in
+regression tests. Personal email recovery already passed live. Test a fresh
+Cloud signup through verification, both fresh sign-ins and one organization
+creation without app enrollment. Test after recovery that the same owner
+returns to that organization and stale access is rejected. Verify a newer
+ineligible decision blocks an earlier setup approval. Exercise
+protected personal recovery with an active app and later code creation after
+skipping signup codes. Rehearse rollback and rerun the full production
+journey with real mail after the paired changes are deployed.
 
 [OpenSpec recovery contract](../../openspec/changes/user-account-recovery/specs/core/spec.md)
 
-## Regional worker setup for QA
 
-The management process owns the regional database queue, delayed-code
-scheduler, encrypted payload dispatch and SMTP delivery. Keep
-`REGIONAL_RECOVERY_ENABLED` off in both binaries until the coordinated test
-environment has the same `REGION` and `MGMT_HOT_PROXY_TOKEN` configured. For
-an enabled local pair, set these on `harbor-mgmt`:
+## Follow-up compatibility contract
 
-- `REGIONAL_RECOVERY_ENABLED=true`
-- `REGIONAL_RECOVERY_CANCEL_URL=https://<qa-host>/recovery/cancel-confirmation`
-- `REGION=<database-region>` and the shared 32-byte hex `SIGNUP_IDENTIFIER_KEY`
-- the isolated `DATABASE_URL`, `REDIS_URL`, and a QA SMTP endpoint through
-  `SIGNUP_SMTP_ADDR`, `SIGNUP_SMTP_FROM`, `SIGNUP_SMTP_USERNAME`, and
-  `SIGNUP_SMTP_PASSWORD`
-- `MGMT_HOT_PROXY_TOKEN` with at least 32 bytes
-
-Set `REGIONAL_RECOVERY_ENABLED=true`, the same proxy token, and
-`REGIONAL_RECOVERY_MGMT_URL` to the regional management HTTPS address on
-`harbor-hot`. The worker runs from the management process and polls every five
-seconds; multiple replicas are safe because the database claim uses leases.
-Never point this setup at production storage or mail.
-
-The repeatable isolated-database worker regression, including captured mail,
-the 15-minute delay, cancellation, proof validation and WebAuthn replacement,
-runs with:
-
-```sh
-DATABASE_URL='postgres://agent@127.0.0.1:5432/harbor_recovery_runtime_test?sslmode=disable' \
-REDIS_URL='redis://127.0.0.1:6379/15' \
-  go test -tags=integration ./internal/mgmtapi -run '^TestRecoveryEnabledRuntimeStartStatusIntegration$' -count=1
-```
+- Keep the existing confidential-client form POST to
+  `/business/recovery/eligibility` and HTTP 204. For the follow-up Cloud
+  client, send `operation=record`, the matching access `token`, explicit
+  `owner_eligible`, and a positive decimal `decision_version`.
+- Send `operation=invalidate` with the previous approval's bound access
+  `token` and the new `decision_version`. The operation is deny-only
+  and idempotent. It cannot create or advance a positive approval. An
+  expired or session-stale approval is already ineffective. Require the
+  same confidential client and validate the binding. Keep Cloud's
+  reference encrypted through expiry, independently of portal logout.
+- Cloud allocates and persists versions in order per issuer-bound account.
+  Core stores the latest version per regional account and confidential
+  client, rejects older decisions, and accepts only identical retries at
+  the same version. Records are immutable per access token. Recheck the
+  current approved version at settings commit. Stale Cloud writes must
+  never restore approval. Block signup completion while withdrawal is
+  pending and retry idempotently. Roll out the additive Core contract
+  before updating Cloud. Legacy request compatibility must never overwrite
+  a versioned decision or bypass current readiness or session status.
+- Keep owner setup eligibility and business readiness separate. A current
+  Admin with qualifying non-owner protection may use the existing Cloud
+  permissions while owner-only setup still requires owner eligibility.
+  Check current membership separately. Do not expose new tenant access
+  from the signup exception or weaken existing live session verification.

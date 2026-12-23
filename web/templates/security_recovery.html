@@ -16,13 +16,21 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 <nav class="nav"><h1>⚓ Harbor</h1><span style="flex:1"></span><a href="/dashboard">← Dashboard</a></nav>
 <main class="container">
   <p class="crumb"><a href="/dashboard">Dashboard</a> › Security &amp; Recovery</p>
+  {{if .CloudReturnURL}}<p id="cloud-return-wrap" hidden><a class="button" id="cloud-return" href="{{.CloudReturnURL}}">Return to Harbor Cloud</a></p>{{end}}
   <section class="card">
     <h2>Recovery settings</h2>
     <p>Keep a passkey for everyday sign-in. If you lose every passkey, email recovery has a security wait of at least 15 minutes after Harbor accepts the alert email.</p>
     <div class="notice"><strong>Skip the wait:</strong> an authenticator app plus either your email or a saved recovery code can recover your account immediately. A spare passkey and saved recovery codes are useful backups too.</div>
     <h3>Personal recovery</h3>
     <p>Email recovery is available by default. You can add another recovery method to use a protected two-proof recovery path. Harbor verifies a new recovery address before it can be used, and it is kept separate from sign-in and app contact details.</p>
-    <div class="actions"><button class="button" type="button" id="add-app">Add an authenticator app</button><a class="button secondary" href="/signup/recovery">Manage saved recovery codes</a></div>
+    <div class="actions"><button class="button" type="button" id="add-app">Add an authenticator app</button><button class="button secondary" type="button" id="rotate-recovery-codes">Create or replace account recovery codes</button></div>
+    <div class="setup" id="account-recovery-codes" hidden>
+      <h3>Account recovery codes</h3>
+      <p>These codes replace your old account recovery codes. Save the new set now. Each code works once. MFA fallback codes are separate.</p>
+      <ul class="codes" id="account-recovery-code-list"></ul>
+      <div id="confirm-recovery-codes" hidden><label for="recovery-code-confirmation">Enter one new code to replace your current set</label><input id="recovery-code-confirmation" autocomplete="one-time-code" maxlength="64"><button class="button" type="button" id="confirm-recovery-codes-button">Confirm and replace codes</button></div>
+      <p id="account-recovery-code-status" role="status" aria-live="polite"></p>
+    </div>
     <div class="setup" id="app-setup" hidden>
       <h3>Connect your authenticator app</h3>
       <p>Open the setup link in your authenticator app, or enter this key manually:</p>
@@ -33,6 +41,12 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
       <input id="app-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
       <p id="app-status" role="status" aria-live="polite"></p>
       <div class="actions"><button class="button" id="confirm-app" type="button">Confirm authenticator</button><button class="button secondary" id="skip-app" type="button">Maybe later</button></div>
+    </div>
+    <div id="authenticator-recovery" hidden>
+      <h3>Use your authenticator for account recovery</h3>
+      <p>Confirm with a fresh passkey assertion. After you enable this, the authenticator plus a verified email or a saved account recovery code can recover your account immediately. Email alone will no longer be enough for personal recovery. If you enabled delayed two-email recovery, it stays available.</p>
+      <button class="button" type="button" id="enable-authenticator-recovery">Enable with passkey</button>
+      <p id="authenticator-recovery-status" role="status" aria-live="polite"></p>
     </div>
   </section>
   <section class="card" aria-labelledby="business-title">
@@ -66,14 +80,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 (function(){
   "use strict";
   var panel=document.getElementById("app-setup"), status=document.getElementById("app-status"), secret=document.getElementById("setup-secret"), link=document.getElementById("provisioning-link"), code=document.getElementById("app-code");
+  function showCloudReturn(){var item=document.getElementById("cloud-return-wrap");if(item)item.hidden=false;}
   function request(path,body){return fetch(path,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});}
   document.getElementById("add-app").addEventListener("click",async function(){
     this.disabled=true; status.textContent="Starting authenticator setup…";
-    try { var response=await request("/mfa/enroll",{}); if(!response.ok)throw Error(); var data=await response.json(); secret.textContent=data.secret; link.href=data.provisioning_uri; panel.hidden=false; status.textContent="Save the authenticator's separate backup codes somewhere safe."; }
+    try { var response=await request("/mfa/enroll",{}); if(!response.ok)throw Error(); var data=await response.json(); secret.textContent=data.secret; link.href=data.provisioning_uri; panel.hidden=false; status.textContent="Save these MFA fallback codes somewhere safe. They are separate from account recovery codes."; }
     catch(e){status.textContent="We couldn't start authenticator setup. Try again after a fresh sign-in.";this.disabled=false;}
   });
   document.getElementById("confirm-app").addEventListener("click",async function(){
-    this.disabled=true; try {var response=await request("/mfa/activate",{code:code.value.trim()});if(!response.ok)throw Error();status.textContent="Authenticator enabled. It can be paired with either email inbox to skip the recovery wait.";document.getElementById("add-app").disabled=false;this.hidden=true;}
+    this.disabled=true; try {var response=await request("/mfa/activate",{code:code.value.trim()});if(!response.ok)throw Error();status.textContent="Authenticator enabled. You can choose account recovery use below with a fresh passkey check.";document.getElementById("add-app").disabled=false;this.hidden=true;loadAuthenticatorRecovery();}
     catch(e){status.textContent="That code couldn't be verified. Check your authenticator and try again.";this.disabled=false;}
   });
   document.getElementById("skip-app").addEventListener("click",function(){panel.hidden=true;document.getElementById("add-app").disabled=false;});
@@ -81,6 +96,30 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
   function decode64(value){var s=value.replace(/-/g,"+").replace(/_/g,"/");while(s.length%4)s+="=";return Uint8Array.from(atob(s),function(c){return c.charCodeAt(0);});}
   function encode64(value){return btoa(String.fromCharCode.apply(null,new Uint8Array(value))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/g,"");}
   function assertionJSON(credential){var r=credential.response;return {id:credential.id,rawId:encode64(credential.rawId),type:credential.type,response:{authenticatorData:encode64(r.authenticatorData),clientDataJSON:encode64(r.clientDataJSON),signature:encode64(r.signature),userHandle:r.userHandle?encode64(r.userHandle):null}};}
+  document.getElementById("rotate-recovery-codes").addEventListener("click",async function(){
+    var button=this,statusBox=document.getElementById("account-recovery-code-status");button.disabled=true;statusBox.textContent="Confirm this change with your passkey.";
+    try {var begin=await request("/security/recovery/codes/assertion/begin",{});if(!begin.ok)throw Error();var b=await begin.json(),o=b.options.publicKey;o.challenge=decode64(o.challenge);if(o.allowCredentials)o.allowCredentials=o.allowCredentials.map(function(c){return Object.assign({},c,{id:decode64(c.id)});});var credential=await navigator.credentials.get({publicKey:o});var finish=await request("/security/recovery/codes/assertion/finish",{intent_id:b.intent_id,assertion:assertionJSON(credential)});if(!finish.ok)throw Error();var data=await finish.json(),list=document.getElementById("account-recovery-code-list");pendingCodeIntent=b.intent_id;document.getElementById("confirm-recovery-codes-button").disabled=false;list.replaceChildren();data.codes.forEach(function(value){var item=document.createElement("li");item.textContent=value;list.appendChild(item);});document.getElementById("account-recovery-codes").hidden=false;document.getElementById("confirm-recovery-codes").hidden=false;statusBox.textContent="Save this set now, then enter one code to replace your current set. Your current codes still work until you confirm.";button.disabled=false;}
+    catch(e){statusBox.textContent="Passkey confirmation failed or expired. Your current codes remain valid. Start again.";button.disabled=false;}
+  });
+  var pendingCodeIntent="";
+  document.getElementById("confirm-recovery-codes-button").addEventListener("click",async function(){var button=this;button.disabled=true;var statusBox=document.getElementById("account-recovery-code-status");try{var r=await request("/security/recovery/codes/confirm",{intent_id:pendingCodeIntent,code:document.getElementById("recovery-code-confirmation").value.trim()});if(!r.ok)throw Error();document.getElementById("confirm-recovery-codes").hidden=true;document.getElementById("account-recovery-code-list").replaceChildren();statusBox.textContent="Your new account recovery codes are ready. The code you entered was used for confirmation.";showCloudReturn();}catch(e){statusBox.textContent="That code could not be confirmed. Your current codes remain valid. Check the code or start again.";button.disabled=false;}});
+  var authRecoveryPanel=document.getElementById("authenticator-recovery"), authRecoveryStatus=document.getElementById("authenticator-recovery-status"), authRecoveryButton=document.getElementById("enable-authenticator-recovery"), activeFactorId="";
+  function loadAuthenticatorRecovery(){return Promise.all([
+    fetch("/security/recovery/state",{credentials:"same-origin",cache:"no-store"}),
+    fetch("/mfa/factors",{credentials:"same-origin",cache:"no-store"})
+  ]).then(async function(responses){if(!responses[0].ok||!responses[1].ok)throw Error();return [await responses[0].json(),await responses[1].json()];}).then(function(data){
+    var state=data[0], factors=data[1].factors||[]; var active=factors.find(function(f){return f.type==="totp"&&f.used;});
+    activeFactorId=active?active.id:"";authRecoveryPanel.hidden=!active||state.authenticator_recovery_enabled;
+    if(state.authenticator_recovery_enabled)authRecoveryStatus.textContent="Your authenticator is enabled for account recovery.";
+  });}
+  loadAuthenticatorRecovery().catch(function(){authRecoveryStatus.textContent="Authenticator recovery settings could not be loaded.";});
+  authRecoveryButton.addEventListener("click",async function(){this.disabled=true;authRecoveryStatus.textContent="Confirm this change with your passkey.";try{
+    var begin=await request("/security/recovery/authenticator/assertion/begin",{factor_id:activeFactorId});if(!begin.ok)throw Error();
+    var b=await begin.json(),o=b.options.publicKey;o.challenge=decode64(o.challenge);if(o.allowCredentials)o.allowCredentials=o.allowCredentials.map(function(c){return Object.assign({},c,{id:decode64(c.id)});});
+    var credential=await navigator.credentials.get({publicKey:o});
+    var finish=await request("/security/recovery/authenticator/assertion/finish",{intent_id:b.intent_id,assertion:assertionJSON(credential)});if(!finish.ok)throw Error();
+    authRecoveryStatus.textContent="Authenticator recovery is enabled. Sign in again to refresh your session.";showCloudReturn();authRecoveryPanel.hidden=true;
+  }catch(e){authRecoveryStatus.textContent="Passkey confirmation failed or expired. Start the confirmation again.";this.disabled=false;}});
   function loadOwnerState(){return fetch("/security/recovery/state",{credentials:"same-origin",cache:"no-store"}).then(function(r){if(!r.ok)throw Error();return r.json();}).then(function(s){
     if(s.policy==="business_two_email"){ownerState.textContent="Two-email business recovery is enabled.";return;}
     if(!s.owner_eligible){document.getElementById("owner-ineligible").hidden=false;ownerState.textContent="Your current business owner eligibility is not available.";return;}
@@ -93,7 +132,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
   document.getElementById("owner-return").addEventListener("click",function(){loadOwnerState().catch(function(){ownerState.textContent="Recovery settings could not be loaded. Try again after a fresh sign-in.";});});
   document.getElementById("send-backup-code").addEventListener("click",async function(){this.disabled=true;ownerError.textContent="";try{var r=await request("/security/recovery/contact",{address:document.getElementById("backup-email").value.trim()});if(!r.ok)throw Error();var d=await r.json();challengeId=d.challenge_id;document.getElementById("backup-verify").hidden=false;ownerError.textContent="Enter the code sent to that address. It expires in 10 minutes.";}catch(e){ownerError.textContent="We couldn't start verification. Check the address and try again.";this.disabled=false;}});
   document.getElementById("verify-backup").addEventListener("click",async function(){this.disabled=true;try{var r=await request("/security/recovery/contact/verify",{challenge_id:challengeId,code:document.getElementById("backup-code").value.trim()});if(!r.ok)throw Error();document.getElementById("backup-email").hidden=true;document.getElementById("backup-verify").hidden=true;document.getElementById("send-backup-code").hidden=true;document.getElementById("enable-two-email").hidden=false;ownerError.textContent="Address verified. Confirm the exact change with your passkey.";}catch(e){ownerError.textContent="That code couldn't be verified. Try again before it expires.";this.disabled=false;}});
-  document.getElementById("enable-two-email").addEventListener("click",async function(){this.disabled=true;try{var begin=await request("/security/recovery/owner/assertion/begin",{challenge_id:challengeId});if(!begin.ok)throw Error();var b=await begin.json(),o=b.options.publicKey;o.challenge=decode64(o.challenge);if(o.allowCredentials)o.allowCredentials=o.allowCredentials.map(function(c){return Object.assign({},c,{id:decode64(c.id)});});var credential=await navigator.credentials.get({publicKey:o});var finish=await request("/security/recovery/owner/assertion/finish",{intent_id:b.intent_id,assertion:assertionJSON(credential)});if(!finish.ok)throw Error();ownerState.textContent="Two-email recovery is enabled. Sign in again to see your updated recovery readiness.";ownerSetup.hidden=true;document.getElementById("owner-maybe-later").hidden=true;}catch(e){ownerError.textContent="Passkey confirmation failed or expired. Start the confirmation again.";this.disabled=false;}});
+  document.getElementById("enable-two-email").addEventListener("click",async function(){this.disabled=true;try{var begin=await request("/security/recovery/owner/assertion/begin",{challenge_id:challengeId});if(!begin.ok)throw Error();var b=await begin.json(),o=b.options.publicKey;o.challenge=decode64(o.challenge);if(o.allowCredentials)o.allowCredentials=o.allowCredentials.map(function(c){return Object.assign({},c,{id:decode64(c.id)});});var credential=await navigator.credentials.get({publicKey:o});var finish=await request("/security/recovery/owner/assertion/finish",{intent_id:b.intent_id,assertion:assertionJSON(credential)});if(!finish.ok)throw Error();ownerState.textContent="Two-email recovery is enabled. Sign in again to return to Harbor Cloud.";showCloudReturn();ownerSetup.hidden=true;document.getElementById("owner-maybe-later").hidden=true;}catch(e){ownerError.textContent="Passkey confirmation failed or expired. Start the confirmation again.";this.disabled=false;}});
 })();
 </script>
 </body>

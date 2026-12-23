@@ -18,13 +18,14 @@ type AccountIdentifier struct {
 }
 
 type AccountSecurityState struct {
-	UserID            pgtype.UUID        `json:"user_id"`
-	Region            string             `json:"region"`
-	RecoveryPolicy    string             `json:"recovery_policy"`
-	PolicyVersion     int64              `json:"policy_version"`
-	SessionVersion    int64              `json:"session_version"`
-	BusinessProtected bool               `json:"business_protected"`
-	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	UserID                       pgtype.UUID        `json:"user_id"`
+	Region                       string             `json:"region"`
+	RecoveryPolicy               string             `json:"recovery_policy"`
+	PolicyVersion                int64              `json:"policy_version"`
+	SessionVersion               int64              `json:"session_version"`
+	BusinessProtected            bool               `json:"business_protected"`
+	UpdatedAt                    pgtype.Timestamptz `json:"updated_at"`
+	RecoveryAuthenticatorEnabled bool               `json:"recovery_authenticator_enabled"`
 }
 
 type AccountTokenBinding struct {
@@ -48,14 +49,26 @@ type AuditEvent struct {
 	PayloadEncrypted []byte `json:"payload_encrypted"`
 }
 
+type BusinessRecoveryDecisionHead struct {
+	UserID          pgtype.UUID        `json:"user_id"`
+	Region          string             `json:"region"`
+	ClientID        string             `json:"client_id"`
+	DecisionVersion int64              `json:"decision_version"`
+	TokenID         string             `json:"token_id"`
+	OwnerEligible   bool               `json:"owner_eligible"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type BusinessRecoveryEligibility struct {
-	UserID        pgtype.UUID        `json:"user_id"`
-	Region        string             `json:"region"`
-	ClientID      string             `json:"client_id"`
-	TokenID       string             `json:"token_id"`
-	OwnerEligible bool               `json:"owner_eligible"`
-	ExpiresAt     pgtype.Timestamptz `json:"expires_at"`
-	RecordedAt    pgtype.Timestamptz `json:"recorded_at"`
+	UserID          pgtype.UUID        `json:"user_id"`
+	Region          string             `json:"region"`
+	ClientID        string             `json:"client_id"`
+	TokenID         string             `json:"token_id"`
+	OwnerEligible   bool               `json:"owner_eligible"`
+	ExpiresAt       pgtype.Timestamptz `json:"expires_at"`
+	RecordedAt      pgtype.Timestamptz `json:"recorded_at"`
+	Operation       string             `json:"operation"`
+	DecisionVersion *int64             `json:"decision_version"`
 }
 
 type ByoDomain struct {
@@ -274,6 +287,8 @@ type RecoverySettingsIntent struct {
 	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
 	ConsumedAt          pgtype.Timestamptz `json:"consumed_at"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	FactorID            pgtype.UUID        `json:"factor_id"`
+	StagedCodes         []byte             `json:"staged_codes"`
 }
 
 type RecoveryTotpStep struct {

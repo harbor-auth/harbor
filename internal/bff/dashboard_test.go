@@ -130,7 +130,7 @@ func TestDashboardSecurityRecoveryRequiresCallerAndRendersRecoveryChoices(t *tes
 	if rec.Code != http.StatusOK {
 		t.Fatalf("authenticated status = %d, want 200", rec.Code)
 	}
-	for _, want := range []string{"15 minutes", "two distinct verified email addresses", "Maybe later", "fresh passkey assertion", `id="backup-email" type="email"`, `id="verify-backup"`, `id="enable-two-email"`, `/security/recovery/contact/verify`, `/security/recovery/owner/assertion/finish`, "Sign in again to see your updated recovery readiness."} {
+	for _, want := range []string{"15 minutes", "two distinct verified email addresses", "Maybe later", "fresh passkey assertion", `id="backup-email" type="email"`, `id="verify-backup"`, `id="enable-two-email"`, `/security/recovery/contact/verify`, `/security/recovery/owner/assertion/finish`, "Sign in again to return to Harbor Cloud."} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Errorf("security page missing %q", want)
 		}
@@ -336,4 +336,50 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func TestDashboardSecurityRecoveryReturnLinkUsesOnlyValidatedSessionReturnTo(t *testing.T) {
+	sessions := NewInMemoryBFFSessionStore()
+	if err := sessions.Create(context.Background(), BFFSessionRecord{RequestID: "sess-cloud", UserID: "user-a", SessionScope: SessionScopeFull, ReturnTo: "https://cloud.example/portal/start", ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestDashHandler(t, &fakeDashConsentStore{}, &fakeDashSessionStore{}, &fakeDashCredStore{}, nil).WithSignupReturnTo(sessions, []string{"cloud.example"})
+	rec := httptest.NewRecorder()
+	h.GetSecurityRecovery(rec, fullScopeSignupRequestWithSession("/dashboard/security", "user-a", "sess-cloud"))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="cloud-return" href="/signin?return_to=https%3A%2F%2Fcloud.example%2Fportal%2Fstart"`) {
+		t.Fatalf("safe Cloud return link missing: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := sessions.Create(context.Background(), BFFSessionRecord{RequestID: "sess-evil", UserID: "user-a", SessionScope: SessionScopeFull, ReturnTo: "https://evil.example/steal", ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	bad := httptest.NewRecorder()
+	h.GetSecurityRecovery(bad, fullScopeSignupRequestWithSession("/dashboard/security", "user-a", "sess-evil"))
+	if strings.Contains(bad.Body.String(), "Return to Harbor Cloud") {
+		t.Fatalf("unallowlisted return destination was rendered: %s", bad.Body.String())
+	}
+}
+
+func TestDashboardSecurityRecoveryCloudFallbackOnCanonicalPageWithoutReturnTo(t *testing.T) {
+	sessions := NewInMemoryBFFSessionStore()
+	if err := sessions.Create(context.Background(), BFFSessionRecord{RequestID: "sess-cloud-empty", UserID: "user-a", SessionScope: SessionScopeFull, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestDashHandler(t, &fakeDashConsentStore{}, &fakeDashSessionStore{}, &fakeDashCredStore{}, nil).
+		WithSignupReturnTo(sessions, nil).
+		WithCloudRecoveryReturnURL("https://cloud.example/login")
+	req := fullScopeSignupRequestWithSession("/security/recovery", "user-a", "sess-cloud-empty")
+	rec := httptest.NewRecorder()
+	h.GetSecurityRecovery(rec, req)
+	want := `id="cloud-return" href="https://cloud.example/login"`
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("trusted Cloud fallback missing without session ReturnTo: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	invalid := newTestDashHandler(t, &fakeDashConsentStore{}, &fakeDashSessionStore{}, &fakeDashCredStore{}, nil).
+		WithCloudRecoveryReturnURL("http://cloud.example/unsafe")
+	bad := httptest.NewRecorder()
+	invalid.GetSecurityRecovery(bad, fullScopeSignupRequestWithSession("/security/recovery", "user-a", "sess-cloud-empty"))
+	if strings.Contains(bad.Body.String(), "Return to Harbor Cloud") {
+		t.Fatalf("non-HTTPS Cloud return destination was rendered: %s", bad.Body.String())
+	}
 }

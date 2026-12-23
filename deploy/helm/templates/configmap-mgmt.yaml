@@ -65,6 +65,9 @@ data:
   AUTHORIZE_COMPLETE_URL: {{ .Values.mgmt.authorizeCompleteURL | quote }}
   # Public base URL emitted by authenticated dynamic client registration.
   REGISTRATION_BASE_URL: {{ required "mgmt.registrationBaseURL is required in production" .Values.mgmt.registrationBaseURL | quote }}
+  {{- if .Values.mgmt.cloudRecoveryReturnURL }}
+  CLOUD_RECOVERY_RETURN_URL: {{ .Values.mgmt.cloudRecoveryReturnURL | quote }}
+  {{- end }}
   # Relay / BYO-domain configuration. These domains are used to generate DNS
   # setup instructions for users who bring their own custom email domains.
   # MTA_DOMAIN is the regional MTA that receives inbound mail (e.g., mta-eu.harbor.id).

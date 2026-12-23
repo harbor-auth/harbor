@@ -31,6 +31,7 @@ import (
 	"github.com/harbor-auth/harbor/internal/crypto"
 	"github.com/harbor-auth/harbor/internal/gen/db"
 	"github.com/harbor-auth/harbor/internal/identity"
+	"github.com/harbor-auth/harbor/internal/mfa"
 	"github.com/harbor-auth/harbor/internal/mgmtapi"
 	"github.com/harbor-auth/harbor/internal/signup"
 	"github.com/harbor-auth/harbor/internal/webauthn"
@@ -185,7 +186,7 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	fixtureOrigin := fmt.Sprintf("https://localhost:%d", fixtureListener.Addr().(*net.TCPAddr).Port)
 	redisSession := bff.NewRedisBFFSessionStore(rc, 5*time.Minute)
 	sessionID := "owner-browser-" + uuid.NewString()
-	if err = redisSession.Create(ctx, bff.BFFSessionRecord{RequestID: sessionID, UserID: enrolled.UserID, SessionScope: bff.SessionScopeFull, ExpiresAt: time.Now().Add(5 * time.Minute)}); err != nil {
+	if err = redisSession.Create(ctx, bff.BFFSessionRecord{RequestID: sessionID, UserID: enrolled.UserID, SessionScope: bff.SessionScopeFull, ReturnTo: "https://cloud.example/portal/start", ExpiresAt: time.Now().Add(5 * time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
 	versionStore := clients.NewDBAccountSessionVersions(q)
@@ -200,7 +201,7 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	if err = versionStore.BindAccessToken(ctx, "fixture-before", enrolled.UserID, "EU", clientID, ver, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if ok, e := versionStore.RecordBusinessEligibility(ctx, "fixture-before", clientID, "EU", true); e != nil || !ok {
+	if ok, e := versionStore.RecordVersionedBusinessDecision(ctx, "fixture-before", clientID, "EU", "record", true, time.Now().UnixNano()); e != nil || !ok {
 		t.Fatalf("seed owner eligibility: %v %v", ok, e)
 	}
 	passkeySessions := webauthn.NewRedisSessionStore(rc, 5*time.Minute)
@@ -209,11 +210,14 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	protocol.WithOwnerSettingsPasskeys(passkeyService)
+	activeFactorID := uuid.New()
 	api, err := mgmtapi.New(enroller, enrollSessions, browserRegistrationStore{}, "https://127.0.0.1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	api.WithOwnerRecovery(protocol).WithCallerSource(browserCaller{})
+	api.WithOwnerRecovery(protocol).WithCallerSource(browserCaller{}).WithRecovery(identity.NewRecoveryManager(), nil, nil, nil).WithMFA(browserMFAFactors{
+		{ID: activeFactorID.String(), Type: mfa.FactorTypeTOTP, Used: true},
+	})
 	templates, err := web.ParseDashboardTemplates()
 	if err != nil {
 		t.Fatal(err)
@@ -224,8 +228,11 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	api.Routes(mux)
-	dash.Routes(mux)
+	dash.WithSignupReturnTo(redisSession, []string{"cloud.example"}).Routes(mux)
 	mailCapture := &browserRecoveryMailCapture{}
+	consentRequestID := uuid.New()
+	consentCookieHash := bytes.Repeat([]byte{7}, 32)
+	consentTokenID := "authenticator-consent-before-" + uuid.NewString()
 	dispatch, err := workers.NewEncryptedRecoveryMailDispatcher(key, mailCapture)
 	if err != nil {
 		t.Fatal(err)
@@ -245,6 +252,42 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 		if _, err := fmt.Fprintf(w, `{"body":%q}`, mailCapture.body); err != nil {
 			t.Errorf("write captured mail fixture response: %v", err)
 		}
+	})
+	mailMux.HandleFunc("POST /__fixture/prepare-auth-consent", func(w http.ResponseWriter, r *http.Request) {
+		currentVersion, e := versionStore.CurrentSessionVersion(r.Context(), enrolled.UserID, "EU")
+		if e == nil {
+			e = versionStore.BindAccessToken(r.Context(), consentTokenID, enrolled.UserID, "EU", clientID, currentVersion, time.Now().Add(time.Hour))
+		}
+		if e == nil {
+			_, e = q.CreateRecoveryRequest(r.Context(), db.CreateRecoveryRequestParams{
+				ID: pgtype.UUID{Bytes: consentRequestID, Valid: true}, BrowserCookieHash: consentCookieHash,
+				ExpiresAt:    pgtype.Timestamptz{Time: time.Now().Add(20 * time.Minute), Valid: true},
+				DeliveryMode: "delayed_email", UserID: uid, Region: "EU",
+			})
+		}
+		if e != nil {
+			http.Error(w, e.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	})
+	mailMux.HandleFunc("GET /__fixture/check-auth-consent", func(w http.ResponseWriter, r *http.Request) {
+		state, e := q.GetAccountSecurityState(r.Context(), db.GetAccountSecurityStateParams{UserID: uid, Region: "EU"})
+		if e != nil {
+			http.Error(w, e.Error(), http.StatusInternalServerError)
+			return
+		}
+		var requestState string
+		if e = pool.QueryRow(r.Context(), `SELECT state FROM recovery_requests WHERE id=$1 AND user_id=$2 AND region='EU'`, consentRequestID, uid).Scan(&requestState); e != nil {
+			http.Error(w, e.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, tokenErr := q.GetCurrentAccountTokenBinding(r.Context(), db.GetCurrentAccountTokenBindingParams{TokenID: consentTokenID, ClientID: clientID, Region: "EU"})
+		if state.RecoveryAuthenticatorEnabled && requestState == "canceled" && tokenErr != nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.Error(w, "consent did not atomically invalidate request and old token", http.StatusConflict)
 	})
 	combined := http.NewServeMux()
 	combined.Handle("/", bff.Middleware(redisSession)(mux))
@@ -269,14 +312,18 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	https.Listener = fixtureListener
 	https.StartTLS()
 	defer https.Close()
-	if _, err = pool.Exec(ctx, "INSERT INTO mfa_factors (id,user_id,region,type,secret) VALUES ($1,$2,'EU','totp',decode('01','hex'))", uuid.New(), uid); err != nil {
+	if _, err = pool.Exec(ctx, "INSERT INTO mfa_factors (id,user_id,region,type,secret,used) VALUES ($1,$2,'EU','totp',decode('01','hex'),true)", activeFactorID, uid); err != nil {
 		t.Fatal(err)
-	} // gives the readiness contract a distinct backup after opt-in
+	}
+	pendingFactorID := uuid.New()
+	if _, err = pool.Exec(ctx, "INSERT INTO mfa_factors (id,user_id,region,type,secret,used) VALUES ($1,$2,'EU','totp',decode('02','hex'),false)", pendingFactorID, uid); err != nil {
+		t.Fatal(err)
+	} // readiness and consent must count only a confirmed factor
 	privateDER, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture := map[string]string{"baseURL": strings.Replace(https.URL, "127.0.0.1", "localhost", 1), "sessionCookie": sessionID, "rpId": "localhost", "credentialId": base64.StdEncoding.EncodeToString(credID), "privateKey": base64.StdEncoding.EncodeToString(privateDER), "userId": enrolled.UserID, "region": "EU", "clientId": clientID, "ownerEmail": ownerEmail, "chromeExecutable": recoveryChromeExecutable(t)}
+	fixture := map[string]string{"baseURL": strings.Replace(https.URL, "127.0.0.1", "localhost", 1), "sessionCookie": sessionID, "rpId": "localhost", "credentialId": base64.StdEncoding.EncodeToString(credID), "privateKey": base64.StdEncoding.EncodeToString(privateDER), "userId": enrolled.UserID, "region": "EU", "clientId": clientID, "ownerEmail": ownerEmail, "activeFactorId": activeFactorID.String(), "pendingFactorId": pendingFactorID.String(), "chromeExecutable": recoveryChromeExecutable(t)}
 	jsonData, err := json.Marshal(fixture)
 	if err != nil {
 		t.Fatal(err)
@@ -297,6 +344,16 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	if err != nil || state.RecoveryPolicy != "business_two_email" || !state.BusinessProtected {
 		t.Fatalf("persisted owner policy: %+v %v", state, err)
 	}
+	if !state.RecoveryAuthenticatorEnabled {
+		t.Fatal("authenticator recovery was not enabled by the fresh passkey ceremony")
+	}
+	var usableCodes int
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM recovery_codes WHERE user_id=$1 AND used_at IS NULL`, uid).Scan(&usableCodes); err != nil {
+		t.Fatal(err)
+	}
+	if usableCodes != 9 {
+		t.Fatalf("confirmed code rotation left %d usable codes, want 9 after consuming one confirmation code", usableCodes)
+	}
 	newVersion, err := versionStore.CurrentSessionVersion(ctx, enrolled.UserID, "EU")
 	if err != nil {
 		t.Fatal(err)
@@ -304,11 +361,43 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	if err = versionStore.BindAccessToken(ctx, "fixture-after", enrolled.UserID, "EU", clientID, newVersion, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if ok, e := versionStore.RecordBusinessEligibility(ctx, "fixture-after", clientID, "EU", true); e != nil || !ok {
+	if ok, e := versionStore.RecordVersionedBusinessDecision(ctx, "fixture-after", clientID, "EU", "record", true, time.Now().UnixNano()); e != nil || !ok {
 		t.Fatalf("new login eligibility: %v %v", ok, e)
 	}
 	if ready, e := versionStore.BusinessRecoveryReady(ctx, "fixture-after", clientID, "EU"); e != nil || !ready {
 		t.Fatalf("new login readiness: %v %v", ready, e)
+	}
+	// Exercise the explicit non-owner Cloud binding predicate independently of
+	// the owner two-email journey above. Confirmed codes can establish protected
+	// readiness without changing the owner-only policy.
+	if _, err = pool.Exec(ctx, `UPDATE account_security_state SET recovery_policy='email', business_protected=false WHERE user_id=$1 AND region='EU'`, uid); err != nil {
+		t.Fatal(err)
+	}
+	current, err := q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: uid, Region: "EU"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `DELETE FROM business_recovery_decision_heads WHERE user_id=$1 AND region='EU' AND client_id=$2`, uid, clientID); err != nil {
+		t.Fatal(err)
+	}
+	nonOwnerToken := "fixture-non-owner"
+	if _, err = pool.Exec(ctx, `INSERT INTO account_token_bindings(token_id,user_id,region,client_id,session_version,expires_at) VALUES($1,$2,'EU',$3,$4,now()+interval '1 hour')`, nonOwnerToken, uid, clientID, current.SessionVersion); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO business_recovery_eligibility(user_id,region,client_id,token_id,owner_eligible,expires_at) VALUES($1,'EU',$2,$3,false,now()+interval '1 hour')`, uid, clientID, nonOwnerToken); err != nil {
+		t.Fatal(err)
+	}
+	intentID := uuid.New()
+	if _, err = pool.Exec(ctx, `INSERT INTO recovery_settings_intents(id,user_id,region,session_id,webauthn_session_hash,change_hash,owner_eligible,expires_at,consumed_at) VALUES($1,$2,'EU','fixture-session',$3,$4,false,now()+interval '5 minutes',now())`, intentID, uid, bytes.Repeat([]byte{7}, 32), []byte("confirmed-codes")); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := q.EnableBusinessProtectionFromRecoveryCodes(ctx, db.EnableBusinessProtectionFromRecoveryCodesParams{UserID: uid, Region: "EU", IntentID: pgtype.UUID{Bytes: intentID, Valid: true}, SessionID: "fixture-session"})
+	if err != nil || rows != 1 {
+		t.Fatalf("confirmed code non-owner activation: rows=%d err=%v", rows, err)
+	}
+	protected, err := q.GetAccountSecurityState(ctx, db.GetAccountSecurityStateParams{UserID: uid, Region: "EU"})
+	if err != nil || !protected.BusinessProtected || protected.RecoveryPolicy != "protected" {
+		t.Fatalf("non-owner readiness policy: %+v %v", protected, err)
 	}
 }
 
@@ -327,6 +416,21 @@ func recoveryChromeExecutable(t *testing.T) string {
 }
 
 type browserSignupMail struct{ code string }
+
+type browserMFAFactors []mfa.Factor
+
+func (browserMFAFactors) Enroll(context.Context, string) (*mfa.EnrollResult, error) {
+	return nil, mfa.ErrNotEnrolled
+}
+func (browserMFAFactors) Activate(context.Context, string, string) error { return mfa.ErrNotEnrolled }
+func (browserMFAFactors) Verify(context.Context, string, string) error   { return mfa.ErrNotEnrolled }
+func (browserMFAFactors) VerifyRecoveryCode(context.Context, string, string) error {
+	return mfa.ErrNotEnrolled
+}
+func (f browserMFAFactors) ListFactors(context.Context, string) ([]mfa.Factor, error) {
+	return []mfa.Factor(f), nil
+}
+func (browserMFAFactors) Disable(context.Context, string) error { return mfa.ErrNotEnrolled }
 
 func (m *browserSignupMail) SendCode(_ context.Context, _, code string) error {
 	m.code = code
