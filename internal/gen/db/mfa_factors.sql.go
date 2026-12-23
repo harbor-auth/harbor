@@ -62,6 +62,21 @@ func (q *Queries) DeleteMFAFactor(ctx context.Context, id pgtype.UUID) error {
 	return err
 }
 
+const deleteMFAFactorsByUser = `-- name: DeleteMFAFactorsByUser :exec
+DELETE FROM mfa_factors
+WHERE user_id = $1 AND region = $2
+`
+
+type DeleteMFAFactorsByUserParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) DeleteMFAFactorsByUser(ctx context.Context, arg DeleteMFAFactorsByUserParams) error {
+	_, err := q.db.Exec(ctx, deleteMFAFactorsByUser, arg.UserID, arg.Region)
+	return err
+}
+
 const getMFAFactor = `-- name: GetMFAFactor :one
 
 SELECT id, region, user_id, type, secret, code_hash, used, created_at FROM mfa_factors

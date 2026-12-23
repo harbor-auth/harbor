@@ -44,6 +44,32 @@ func TestCanRemoveRecoveryAuthenticator(t *testing.T) {
 	}
 }
 
+func TestCanRemoveRecoveryAuthenticatorFromBusinessProtection(t *testing.T) {
+	for _, tc := range []struct {
+		name                                              string
+		policy                                            RecoveryPolicy
+		businessProtected, enabled, hasActive, hasPrimary bool
+		hasTwoEmail, hasSavedCode, hasSparePasskey        bool
+		want                                              bool
+	}{
+		{"verified two-email backup", RecoveryPolicyBusinessTwoEmail, true, true, true, true, true, false, false, true},
+		{"saved recovery code", RecoveryPolicyBusinessTwoEmail, true, true, true, true, false, true, false, true},
+		{"spare passkey", RecoveryPolicyBusinessTwoEmail, true, true, true, true, false, false, true, true},
+		{"authenticator is sole business backup", RecoveryPolicyBusinessTwoEmail, true, true, true, false, false, false, false, false},
+		{"business recovery code without primary email is not enough", RecoveryPolicyBusinessTwoEmail, true, true, true, false, false, false, true, false},
+		{"ordinary user is unaffected", RecoveryPolicyEmail, false, true, true, false, false, false, false, true},
+		{"inactive authenticator is unaffected", RecoveryPolicyProtected, false, true, false, false, false, false, false, true},
+		{"personal protected needs email and saved code", RecoveryPolicyProtected, false, true, true, true, false, true, false, true},
+		{"unknown policy fails closed", RecoveryPolicy("unknown"), false, true, true, true, false, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CanRemoveRecoveryAuthenticatorWithBusinessProtection(tc.policy, tc.businessProtected, tc.enabled, tc.hasActive, tc.hasPrimary, tc.hasTwoEmail, tc.hasSavedCode, tc.hasSparePasskey); got != tc.want {
+				t.Fatalf("CanRemoveRecoveryAuthenticatorWithBusinessProtection() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestValidateRecoveryProofCombination(t *testing.T) {
 	tests := []struct {
 		name     string

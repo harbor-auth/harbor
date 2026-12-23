@@ -30,3 +30,7 @@ WHERE id = $1
 -- name: DeleteMFAFactor :exec
 DELETE FROM mfa_factors
 WHERE id = $1;
+
+-- name: DeleteMFAFactorsByUser :exec
+DELETE FROM mfa_factors
+WHERE user_id = sqlc.arg(user_id) AND region = sqlc.arg(region);

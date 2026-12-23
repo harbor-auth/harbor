@@ -540,6 +540,31 @@ func (q *Queries) DeletePendingRecoveryContact(ctx context.Context, arg DeletePe
 	return result.RowsAffected(), nil
 }
 
+const disableRecoveryAuthenticatorAfterMFARemoval = `-- name: DisableRecoveryAuthenticatorAfterMFARemoval :execrows
+UPDATE account_security_state s
+SET recovery_authenticator_enabled=false,
+    policy_version=policy_version+1,
+    session_version=session_version+1,
+    updated_at=now()
+FROM users u
+WHERE s.user_id=$1 AND s.region=$2
+  AND u.id=s.user_id AND u.region=s.region
+  AND s.recovery_authenticator_enabled
+`
+
+type DisableRecoveryAuthenticatorAfterMFARemovalParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+func (q *Queries) DisableRecoveryAuthenticatorAfterMFARemoval(ctx context.Context, arg DisableRecoveryAuthenticatorAfterMFARemovalParams) (int64, error) {
+	result, err := q.db.Exec(ctx, disableRecoveryAuthenticatorAfterMFARemoval, arg.UserID, arg.Region)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const enableBusinessProtectionFromRecoveryCodes = `-- name: EnableBusinessProtectionFromRecoveryCodes :execrows
 UPDATE account_security_state s SET recovery_policy='protected', business_protected=true
 FROM recovery_settings_intents i
@@ -936,6 +961,51 @@ func (q *Queries) GetPendingRecoveryContact(ctx context.Context, arg GetPendingR
 		&i.VerifiedAt,
 		&i.Attempts,
 		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getRecoveryAuthenticatorRemovalState = `-- name: GetRecoveryAuthenticatorRemovalState :one
+SELECT s.recovery_policy, s.recovery_authenticator_enabled, s.business_protected,
+ EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used) AS has_active_factor,
+ EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL) AS has_primary,
+ EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL) AS has_saved_code,
+ COALESCE((s.recovery_policy='business_two_email'
+  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
+  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.verified_at IS NOT NULL)),false) AS has_two_email,
+ (SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey') >= 2 AS has_spare_passkey
+FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
+WHERE s.user_id=$1 AND s.region=$2
+`
+
+type GetRecoveryAuthenticatorRemovalStateParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Region string      `json:"region"`
+}
+
+type GetRecoveryAuthenticatorRemovalStateRow struct {
+	RecoveryPolicy               string      `json:"recovery_policy"`
+	RecoveryAuthenticatorEnabled bool        `json:"recovery_authenticator_enabled"`
+	BusinessProtected            bool        `json:"business_protected"`
+	HasActiveFactor              bool        `json:"has_active_factor"`
+	HasPrimary                   bool        `json:"has_primary"`
+	HasSavedCode                 bool        `json:"has_saved_code"`
+	HasTwoEmail                  interface{} `json:"has_two_email"`
+	HasSparePasskey              bool        `json:"has_spare_passkey"`
+}
+
+func (q *Queries) GetRecoveryAuthenticatorRemovalState(ctx context.Context, arg GetRecoveryAuthenticatorRemovalStateParams) (GetRecoveryAuthenticatorRemovalStateRow, error) {
+	row := q.db.QueryRow(ctx, getRecoveryAuthenticatorRemovalState, arg.UserID, arg.Region)
+	var i GetRecoveryAuthenticatorRemovalStateRow
+	err := row.Scan(
+		&i.RecoveryPolicy,
+		&i.RecoveryAuthenticatorEnabled,
+		&i.BusinessProtected,
+		&i.HasActiveFactor,
+		&i.HasPrimary,
+		&i.HasSavedCode,
+		&i.HasTwoEmail,
+		&i.HasSparePasskey,
 	)
 	return i, err
 }

@@ -101,6 +101,24 @@ func CanRemoveRecoveryAuthenticator(policy RecoveryPolicy, enabled, hasActiveFac
 	return hasVerifiedPrimary && hasUnusedSavedCode
 }
 
+// CanRemoveRecoveryAuthenticatorWithBusinessProtection reports whether MFA
+// removal leaves the account's required recovery backup usable. Business
+// protection accepts a verified two-email path, a saved account recovery code,
+// or a spare passkey. Personal protected recovery requires a verified email
+// and a saved account recovery code after its authenticator is removed.
+func CanRemoveRecoveryAuthenticatorWithBusinessProtection(policy RecoveryPolicy, businessProtected, enabled, hasActiveFactor, hasVerifiedPrimary, hasTwoEmail, hasUnusedSavedCode, hasSparePasskey bool) bool {
+	if !enabled || !hasActiveFactor {
+		return true
+	}
+	if businessProtected {
+		return hasTwoEmail || (hasVerifiedPrimary && (hasUnusedSavedCode || hasSparePasskey))
+	}
+	if policy == RecoveryPolicyEmail {
+		return true
+	}
+	return policy == RecoveryPolicyProtected && hasVerifiedPrimary && hasUnusedSavedCode
+}
+
 // RecoveryCodeVerifier returns a keyed verifier suitable for the
 // recovery_request_contacts.code_verifier column. Callers must supply a
 // dedicated secret key (never a logging or encryption key) and bind the code

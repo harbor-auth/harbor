@@ -695,7 +695,7 @@ func (s *Server) PostRecoveryCodesConfirm(w http.ResponseWriter, r *http.Request
 		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "account recovery code setup unavailable")
 		return
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(r.Context())) }()
+	defer func() { _ = tx.Rollback(context.WithoutCancel(r.Context())) }() //nolint:errcheck // rollback is a no-op after commit.
 	q := db.New(tx)
 	uidDB := pgtype.UUID{Bytes: uid, Valid: true}
 	if _, err = q.LockRecoveryAccount(r.Context(), db.LockRecoveryAccountParams{UserID: uidDB, Region: s.ownerRecovery.region}); err != nil {

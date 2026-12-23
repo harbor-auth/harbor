@@ -198,6 +198,7 @@ type Querier interface {
 	// future namespace id reuse can never resolve through a stale mapping.
 	DeleteFederatedIdentitiesByNamespace(ctx context.Context, namespaceID string) error
 	DeleteMFAFactor(ctx context.Context, id pgtype.UUID) error
+	DeleteMFAFactorsByUser(ctx context.Context, arg DeleteMFAFactorsByUserParams) error
 	DeletePendingRecoveryContact(ctx context.Context, arg DeletePendingRecoveryContactParams) (int64, error)
 	// Deletes all recovery codes for a user. Used when regenerating codes
 	// (old codes are invalidated when new ones are issued).
@@ -205,6 +206,7 @@ type Querier interface {
 	// DeleteRelyingParty removes a client registration (RFC 7592 DELETE). Used for
 	// dynamic client de-registration. Cascades to grants via FK.
 	DeleteRelyingParty(ctx context.Context, clientID string) error
+	DisableRecoveryAuthenticatorAfterMFARemoval(ctx context.Context, arg DisableRecoveryAuthenticatorAfterMFARemovalParams) (int64, error)
 	DrainActiveSigningKey(ctx context.Context, retireAfter pgtype.Timestamptz) error
 	// Confirmed saved codes can satisfy a current non-owner Cloud protection
 	// decision. This deliberately does not enable owner two-email recovery.
@@ -321,6 +323,7 @@ type Querier interface {
 	// Gets the current lockout state for a user. Returns NULL if no record
 	// exists (user has never failed a recovery attempt).
 	GetRecoveryAttempts(ctx context.Context, userID pgtype.UUID) (RecoveryAttempt, error)
+	GetRecoveryAuthenticatorRemovalState(ctx context.Context, arg GetRecoveryAuthenticatorRemovalStateParams) (GetRecoveryAuthenticatorRemovalStateRow, error)
 	// Retrieves all recovery codes for a user (used and unused).
 	// Caller uses this to validate a submitted code against the hashes.
 	GetRecoveryCodesByUser(ctx context.Context, userID pgtype.UUID) ([]RecoveryCode, error)

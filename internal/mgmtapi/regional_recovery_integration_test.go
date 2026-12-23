@@ -524,6 +524,132 @@ func TestRecoveryBrowserBoundEndToEndIntegration(t *testing.T) {
 	}
 }
 
+func TestMFARemovalKeepsRecoveryStateConsistentIntegration(t *testing.T) {
+	ctx := context.Background()
+	dsn := requiredIntegrationDatabaseURL(t)
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	schema := "mfa_remove_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err = admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, dropErr := admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); dropErr != nil {
+			t.Errorf("drop isolated integration schema: %v", dropErr)
+		}
+	}()
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	migrations, err := filepath.Glob("../../db/migrations/*.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, migration := range migrations {
+		contents, readErr := os.ReadFile(migration)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if _, err = pool.Exec(ctx, string(contents)); err != nil {
+			t.Fatalf("apply %s: %v", migration, err)
+		}
+	}
+
+	userID, factorID, contactID, requestID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	if _, err = pool.Exec(ctx, `INSERT INTO users(id,region,status,dek_wrapped,pairwise_secret) VALUES($1,'EU','active',decode('01','hex'),decode('02','hex'))`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO account_security_state(user_id,region,recovery_policy,recovery_authenticator_enabled) VALUES($1,'EU','protected',true)`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO recovery_contacts(id,user_id,region,address_hash,address_encrypted,verified_at,role) VALUES($1,$2,'EU',decode('03','hex'),decode('04','hex'),now(),'primary')`, contactID, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO mfa_factors(id,user_id,region,type,secret,used) VALUES($1,$2,'EU','totp',decode('01','hex'),true)`, factorID, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO recovery_requests(id,user_id,region,browser_cookie_hash,policy_version,state,expires_at) VALUES($1,$2,'EU',decode('05','hex'),1,'pending',now()+interval '20 minutes')`, requestID, userID); err != nil {
+		t.Fatal(err)
+	}
+
+	protocol, err := NewRegionalRecoveryProtocol(pool, "EU", []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newMFAServer(&fakeMFAService{}).WithOwnerRecovery(protocol).WithCallerSource(fakeCallerSource{userID: userID.String()})
+	delete := func() *httptest.ResponseRecorder {
+		mux := http.NewServeMux()
+		server.Routes(mux)
+		req := httptest.NewRequest(http.MethodDelete, "/mfa/factors/"+factorID.String(), nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := delete(); rec.Code != http.StatusConflict {
+		t.Fatalf("last recovery method removal status=%d, want 409", rec.Code)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO recovery_codes(user_id,code_hash,salt) VALUES($1,decode('06','hex'),decode('07','hex'))`, userID); err != nil {
+		t.Fatal(err)
+	}
+	lockedTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.New(lockedTx).LockRecoveryAccount(ctx, db.LockRecoveryAccountParams{UserID: pgtype.UUID{Bytes: userID, Valid: true}, Region: "EU"}); err != nil {
+		_ = lockedTx.Rollback(ctx) //nolint:errcheck // cleanup after setup failure.
+		t.Fatal(err)
+	}
+	deleteResult := make(chan *httptest.ResponseRecorder, 1)
+	go func() { deleteResult <- delete() }()
+	time.Sleep(100 * time.Millisecond)
+	if _, err = lockedTx.Exec(ctx, `UPDATE recovery_codes SET used_at=now() WHERE user_id=$1 AND used_at IS NULL`, userID); err != nil {
+		_ = lockedTx.Rollback(ctx) //nolint:errcheck // cleanup after setup failure.
+		t.Fatal(err)
+	}
+	if err = lockedTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rec := <-deleteResult; rec.Code != http.StatusConflict {
+		t.Fatalf("concurrent removal after final code consumption status=%d, want 409", rec.Code)
+	}
+	var stillEnabled bool
+	if err = pool.QueryRow(ctx, `SELECT recovery_authenticator_enabled FROM account_security_state WHERE user_id=$1`, userID).Scan(&stillEnabled); err != nil || !stillEnabled {
+		t.Fatalf("failed removal changed recovery authenticator state: enabled=%v err=%v", stillEnabled, err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO recovery_codes(user_id,code_hash,salt) VALUES($1,decode('08','hex'),decode('09','hex'))`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if rec := delete(); rec.Code != http.StatusNoContent {
+		t.Fatalf("removal with remaining recovery code status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var factors int
+	var enabled bool
+	var policyVersion, sessionVersion int64
+	var requestState string
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM mfa_factors WHERE user_id=$1`, userID).Scan(&factors); err != nil {
+		t.Fatal(err)
+	}
+	if err = pool.QueryRow(ctx, `SELECT recovery_authenticator_enabled,policy_version,session_version FROM account_security_state WHERE user_id=$1`, userID).Scan(&enabled, &policyVersion, &sessionVersion); err != nil {
+		t.Fatal(err)
+	}
+	if err = pool.QueryRow(ctx, `SELECT state FROM recovery_requests WHERE id=$1`, requestID).Scan(&requestState); err != nil {
+		t.Fatal(err)
+	}
+	if factors != 0 || enabled || policyVersion != 2 || sessionVersion != 2 || requestState != "canceled" {
+		t.Fatalf("post-removal state factors=%d enabled=%v policy=%d session=%d request=%q", factors, enabled, policyVersion, sessionVersion, requestState)
+	}
+}
+
 func TestBusinessRecoveryMixedProofsAndDelayedEmailPairIntegration(t *testing.T) {
 	ctx := context.Background()
 	dsn := requiredIntegrationDatabaseURL(t)

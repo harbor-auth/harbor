@@ -7,8 +7,11 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
+	db "github.com/harbor-auth/harbor/internal/gen/db"
 	"github.com/harbor-auth/harbor/internal/identity"
 	"github.com/harbor-auth/harbor/internal/mfa"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // maxMFABody caps MFA request bodies. They carry only a short TOTP or recovery
@@ -389,25 +392,53 @@ func (s *Server) DeleteMFAFactor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.ownerRecovery != nil {
-		var policy string
-		var enabled, hasActive, hasPrimary, hasSavedCode bool
-		err := s.ownerRecovery.pool.QueryRow(r.Context(), `
-SELECT COALESCE((SELECT recovery_policy FROM account_security_state WHERE user_id=$1 AND region=$2),'email'),
-       COALESCE((SELECT recovery_authenticator_enabled FROM account_security_state WHERE user_id=$1 AND region=$2),false),
-       EXISTS (SELECT 1 FROM mfa_factors WHERE user_id=$1 AND region=$2 AND type='totp' AND used),
-       EXISTS (SELECT 1 FROM recovery_contacts WHERE user_id=$1 AND region=$2 AND role='primary' AND active AND verified_at IS NOT NULL),
-	   EXISTS (SELECT 1 FROM recovery_codes WHERE user_id=$1 AND used_at IS NULL)`, userID, s.ownerRecovery.region).Scan(&policy, &enabled, &hasActive, &hasPrimary, &hasSavedCode)
+		uid, err := uuid.Parse(userID)
 		if err != nil {
-			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "recovery settings unavailable")
+			s.writeError(w, http.StatusUnauthorized, "unauthorized", "invalid account session")
 			return
 		}
-		if !identity.CanRemoveRecoveryAuthenticator(identity.RecoveryPolicy(policy), enabled, hasActive, hasPrimary, hasSavedCode) {
+		uidDB := pgtype.UUID{Bytes: uid, Valid: true}
+		tx, err := s.ownerRecovery.pool.Begin(r.Context())
+		if err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "recovery settings unavailable", "recovery settings unavailable")
+			return
+		}
+		defer func() { _ = tx.Rollback(context.WithoutCancel(r.Context())) }() //nolint:errcheck // rollback is a no-op after commit.
+		q := db.New(tx)
+		lockParams := db.LockRecoveryAccountParams{UserID: uidDB, Region: s.ownerRecovery.region}
+		if _, err = q.LockRecoveryAccount(r.Context(), lockParams); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "recovery settings unavailable", "recovery settings unavailable")
+			return
+		}
+		state, err := q.GetRecoveryAuthenticatorRemovalState(r.Context(), db.GetRecoveryAuthenticatorRemovalStateParams{UserID: uidDB, Region: s.ownerRecovery.region})
+		hasTwoEmail, ok := state.HasTwoEmail.(bool)
+		if err != nil || !ok {
+			s.writeError(w, http.StatusServiceUnavailable, "recovery settings unavailable", "recovery settings unavailable")
+			return
+		}
+		if !identity.CanRemoveRecoveryAuthenticatorWithBusinessProtection(identity.RecoveryPolicy(state.RecoveryPolicy), state.BusinessProtected, state.RecoveryAuthenticatorEnabled, state.HasActiveFactor, state.HasPrimary, hasTwoEmail, state.HasSavedCode, state.HasSparePasskey) {
 			s.writeError(w, http.StatusConflict, "recovery_backup_required", "add another recovery method before removing this authenticator")
 			return
 		}
-	}
-
-	if err := s.mfa.Disable(r.Context(), userID); err != nil {
+		if err = q.DeleteMFAFactorsByUser(r.Context(), db.DeleteMFAFactorsByUserParams{UserID: uidDB, Region: s.ownerRecovery.region}); err != nil {
+			s.writeError(w, http.StatusInternalServerError, "server_error", "failed to disable MFA")
+			return
+		}
+		if state.RecoveryAuthenticatorEnabled {
+			if _, err = q.DisableRecoveryAuthenticatorAfterMFARemoval(r.Context(), db.DisableRecoveryAuthenticatorAfterMFARemovalParams{UserID: uidDB, Region: s.ownerRecovery.region}); err != nil {
+				s.writeError(w, http.StatusServiceUnavailable, "recovery settings unavailable", "recovery settings unavailable")
+				return
+			}
+			if _, err = q.CancelPendingRecoveryForSettings(r.Context(), db.CancelPendingRecoveryForSettingsParams{UserID: uidDB, Region: s.ownerRecovery.region}); err != nil {
+				s.writeError(w, http.StatusServiceUnavailable, "recovery settings unavailable", "recovery settings unavailable")
+				return
+			}
+		}
+		if err = tx.Commit(r.Context()); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "recovery settings unavailable", "recovery settings unavailable")
+			return
+		}
+	} else if err := s.mfa.Disable(r.Context(), userID); err != nil {
 		s.logger.ErrorContext(r.Context(), "mgmtapi: MFA disable failed", "error", err)
 		s.writeError(w, http.StatusInternalServerError, "server_error", "failed to disable MFA")
 		return

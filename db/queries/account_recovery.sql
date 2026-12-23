@@ -78,6 +78,18 @@ WHERE r.region=sqlc.arg(region) AND rc.cancellation_token_hash=sqlc.arg(token_ha
 SELECT s.* FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
 WHERE s.user_id=$1 AND s.region=$2 FOR UPDATE OF s;
 
+-- name: GetRecoveryAuthenticatorRemovalState :one
+SELECT s.recovery_policy, s.recovery_authenticator_enabled, s.business_protected,
+ EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND f.used) AS has_active_factor,
+ EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL) AS has_primary,
+ EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL) AS has_saved_code,
+ COALESCE((s.recovery_policy='business_two_email'
+  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
+  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.verified_at IS NOT NULL)),false) AS has_two_email,
+ (SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey') >= 2 AS has_spare_passkey
+FROM account_security_state s JOIN users u ON u.id=s.user_id AND u.region=s.region
+WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region);
+
 -- name: MarkRecoveryRequestVerified :execrows
 UPDATE recovery_requests r SET state='verified', verified_at=now(),
  registration_expires_at=LEAST(r.expires_at, sqlc.arg(registration_expires_at))
@@ -410,6 +422,17 @@ WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region) AND u.id=s.user_
 -- name: CancelPendingRecoveryForSettings :execrows
 UPDATE recovery_requests SET state='canceled',canceled_at=now()
 WHERE user_id=sqlc.arg(user_id) AND region=sqlc.arg(region) AND state IN ('pending','verified');
+
+-- name: DisableRecoveryAuthenticatorAfterMFARemoval :execrows
+UPDATE account_security_state s
+SET recovery_authenticator_enabled=false,
+    policy_version=policy_version+1,
+    session_version=session_version+1,
+    updated_at=now()
+FROM users u
+WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region)
+  AND u.id=s.user_id AND u.region=s.region
+  AND s.recovery_authenticator_enabled;
 
 -- name: AdvanceRecoveryCodesVersion :execrows
 UPDATE account_security_state
