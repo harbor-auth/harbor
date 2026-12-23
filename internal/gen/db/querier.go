@@ -465,6 +465,7 @@ type Querier interface {
 	ReactivateRelayAddress(ctx context.Context, id pgtype.UUID) error
 	RecordBusinessRecoveryEligibility(ctx context.Context, arg RecordBusinessRecoveryEligibilityParams) (int64, error)
 	RecordRecoveryAuditEvent(ctx context.Context, arg RecordRecoveryAuditEventParams) error
+	RecordVersionedBusinessRecoveryDecision(ctx context.Context, arg RecordVersionedBusinessRecoveryDecisionParams) (*bool, error)
 	ReplaceUserDEK(ctx context.Context, arg ReplaceUserDEKParams) error
 	// Resets the lockout state for a user after successful recovery.
 	// Clears failed_count and locked_until.

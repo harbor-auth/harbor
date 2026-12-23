@@ -310,7 +310,7 @@ func (s *Server) PostOwnerRecoveryAssertionBegin(w http.ResponseWriter, r *http.
 		}
 	}
 	eligible := false
-	if err := p.pool.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM business_recovery_eligibility e JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id JOIN account_security_state a ON a.user_id=e.user_id AND a.region=e.region WHERE e.user_id=$1 AND e.region=$2 AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=a.session_version)`, uid, p.region).Scan(&eligible); err != nil || !eligible {
+	if err := p.pool.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM business_recovery_decision_heads h JOIN business_recovery_eligibility e ON e.user_id=h.user_id AND e.region=h.region AND e.client_id=h.client_id AND e.token_id=h.token_id AND e.decision_version=h.decision_version JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id JOIN account_security_state a ON a.user_id=e.user_id AND a.region=e.region WHERE e.user_id=$1 AND e.region=$2 AND h.owner_eligible AND e.owner_eligible AND e.operation='record' AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=a.session_version)`, uid, p.region).Scan(&eligible); err != nil || !eligible {
 		s.writeError(w, http.StatusForbidden, "owner_ineligible", "current owner eligibility is required")
 		return
 	}

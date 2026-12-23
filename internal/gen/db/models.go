@@ -48,14 +48,26 @@ type AuditEvent struct {
 	PayloadEncrypted []byte `json:"payload_encrypted"`
 }
 
+type BusinessRecoveryDecisionHead struct {
+	UserID          pgtype.UUID        `json:"user_id"`
+	Region          string             `json:"region"`
+	ClientID        string             `json:"client_id"`
+	DecisionVersion int64              `json:"decision_version"`
+	TokenID         string             `json:"token_id"`
+	OwnerEligible   bool               `json:"owner_eligible"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type BusinessRecoveryEligibility struct {
-	UserID        pgtype.UUID        `json:"user_id"`
-	Region        string             `json:"region"`
-	ClientID      string             `json:"client_id"`
-	TokenID       string             `json:"token_id"`
-	OwnerEligible bool               `json:"owner_eligible"`
-	ExpiresAt     pgtype.Timestamptz `json:"expires_at"`
-	RecordedAt    pgtype.Timestamptz `json:"recorded_at"`
+	UserID          pgtype.UUID        `json:"user_id"`
+	Region          string             `json:"region"`
+	ClientID        string             `json:"client_id"`
+	TokenID         string             `json:"token_id"`
+	OwnerEligible   bool               `json:"owner_eligible"`
+	ExpiresAt       pgtype.Timestamptz `json:"expires_at"`
+	RecordedAt      pgtype.Timestamptz `json:"recorded_at"`
+	Operation       string             `json:"operation"`
+	DecisionVersion *int64             `json:"decision_version"`
 }
 
 type ByoDomain struct {

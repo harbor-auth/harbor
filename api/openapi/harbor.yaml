@@ -1133,6 +1133,15 @@ components:
         owner_eligible:
           type: boolean
           description: Server-side owner or confirmed onboarding result from the authenticated business client.
+        operation:
+          type: string
+          enum: [record, invalidate]
+          description: Omit only for legacy staged-rollout requests. Invalidation must set owner_eligible to false.
+        decision_version:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Positive account and client ordered version. Required for invalidate and for versioned record operations.
     IntrospectResponse:
       type: object
       description: >-

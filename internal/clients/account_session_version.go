@@ -19,6 +19,7 @@ type accountSessionVersionQuerier interface {
 	GetCurrentAccountTokenBinding(context.Context, db.GetCurrentAccountTokenBindingParams) (db.GetCurrentAccountTokenBindingRow, error)
 	GetBusinessRecoveryReady(context.Context, db.GetBusinessRecoveryReadyParams) (bool, error)
 	RecordBusinessRecoveryEligibility(context.Context, db.RecordBusinessRecoveryEligibilityParams) (int64, error)
+	RecordVersionedBusinessRecoveryDecision(context.Context, db.RecordVersionedBusinessRecoveryDecisionParams) (*bool, error)
 }
 
 // DBAccountSessionVersions reads the shared regional account version used to
@@ -96,4 +97,16 @@ func (s *DBAccountSessionVersions) RecordBusinessEligibility(ctx context.Context
 		return false, fmt.Errorf("business recovery eligibility: persist: %w", err)
 	}
 	return rows == 1, nil
+}
+
+func (s *DBAccountSessionVersions) RecordVersionedBusinessDecision(ctx context.Context, tokenID, clientID, region, operation string, ownerEligible bool, version int64) (bool, error) {
+	versionValue := version
+	accepted, err := s.q.RecordVersionedBusinessRecoveryDecision(ctx, db.RecordVersionedBusinessRecoveryDecisionParams{
+		TokenID: tokenID, ClientID: clientID, Region: region, Operation: operation,
+		OwnerEligible: ownerEligible, DecisionVersion: &versionValue,
+	})
+	if err != nil {
+		return false, fmt.Errorf("business recovery decision: persist: %w", err)
+	}
+	return accepted != nil && *accepted, nil
 }

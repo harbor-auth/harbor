@@ -258,10 +258,47 @@ SELECT b.user_id,b.region,b.client_id,b.token_id,sqlc.arg(owner_eligible),b.expi
 FROM account_token_bindings b JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
 WHERE b.token_id=sqlc.arg(token_id) AND b.client_id=sqlc.arg(client_id) AND b.region=sqlc.arg(region)
  AND b.expires_at>now() AND b.session_version=s.session_version
-ON CONFLICT(region,token_id) DO UPDATE SET owner_eligible=EXCLUDED.owner_eligible
-WHERE business_recovery_eligibility.user_id=EXCLUDED.user_id
- AND business_recovery_eligibility.client_id=EXCLUDED.client_id
- AND business_recovery_eligibility.owner_eligible=EXCLUDED.owner_eligible;
+ON CONFLICT(region,token_id) DO NOTHING;
+
+-- name: RecordVersionedBusinessRecoveryDecision :one
+WITH binding AS MATERIALIZED (
+ SELECT b.user_id,b.region,b.client_id,b.token_id,b.expires_at
+ FROM account_token_bindings b JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
+ JOIN users u ON u.id=b.user_id AND u.region=b.region AND u.status='active'
+ WHERE b.token_id=sqlc.arg(token_id) AND b.client_id=sqlc.arg(client_id) AND b.region=sqlc.arg(region)
+  AND b.expires_at>now() AND b.session_version=s.session_version
+ FOR UPDATE OF s
+), decision AS (
+ INSERT INTO business_recovery_eligibility(user_id,region,client_id,token_id,owner_eligible,expires_at,operation,decision_version)
+ SELECT b.user_id,b.region,b.client_id,b.token_id,sqlc.arg(owner_eligible),b.expires_at,sqlc.arg(operation),sqlc.arg(decision_version)
+ FROM binding b
+ WHERE NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
+  WHERE h.user_id=b.user_id AND h.region=b.region AND h.client_id=b.client_id
+   AND h.decision_version>=sqlc.arg(decision_version))
+ ON CONFLICT(region,token_id) DO NOTHING
+ RETURNING user_id,region,client_id,token_id,owner_eligible,operation,decision_version
+), known AS (
+ SELECT d.user_id,d.region,d.client_id,d.token_id,d.owner_eligible,d.operation,d.decision_version
+ FROM decision d
+ UNION ALL
+ SELECT e.user_id,e.region,e.client_id,e.token_id,e.owner_eligible,e.operation,e.decision_version
+ FROM business_recovery_eligibility e JOIN binding b USING(user_id,region,client_id,token_id)
+ WHERE e.operation=sqlc.arg(operation) AND e.owner_eligible=sqlc.arg(owner_eligible)
+  AND e.decision_version=sqlc.arg(decision_version)
+  AND NOT EXISTS (SELECT 1 FROM decision)
+), accepted AS (
+ INSERT INTO business_recovery_decision_heads(user_id,region,client_id,decision_version,token_id,owner_eligible)
+ SELECT user_id,region,client_id,decision_version,token_id,owner_eligible FROM known
+ ON CONFLICT(user_id,region,client_id) DO UPDATE SET decision_version=EXCLUDED.decision_version,
+  token_id=EXCLUDED.token_id,owner_eligible=EXCLUDED.owner_eligible,updated_at=now()
+ WHERE business_recovery_decision_heads.decision_version < EXCLUDED.decision_version
+ RETURNING decision_version
+)
+SELECT EXISTS(SELECT 1 FROM accepted) OR EXISTS (
+ SELECT 1 FROM known k JOIN business_recovery_decision_heads h USING(user_id,region,client_id)
+ WHERE h.decision_version=k.decision_version AND h.token_id=k.token_id
+  AND h.owner_eligible=k.owner_eligible
+) AS accepted;
 
 -- name: CreatePendingRecoveryContact :one
 INSERT INTO pending_recovery_contacts(id,user_id,region,address_hash,address_encrypted,code_verifier,expires_at)
@@ -327,8 +364,8 @@ WHERE s.user_id=sqlc.arg(user_id) AND s.region=sqlc.arg(region) AND u.id=s.user_
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='primary' AND c.active AND c.verified_at IS NOT NULL)
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.verified_at IS NOT NULL)
  AND EXISTS (SELECT 1 FROM recovery_contacts c WHERE c.user_id=s.user_id AND c.region=s.region AND c.role='backup' AND c.active AND c.address_hash=i.change_hash)
- AND EXISTS (SELECT 1 FROM business_recovery_eligibility e JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
-  WHERE e.user_id=s.user_id AND e.region=s.region AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now() AND b.session_version=s.session_version);
+ AND EXISTS (SELECT 1 FROM business_recovery_decision_heads h JOIN business_recovery_eligibility e ON e.token_id=h.token_id AND e.user_id=h.user_id AND e.region=h.region AND e.client_id=h.client_id JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+  WHERE h.user_id=s.user_id AND h.region=s.region AND h.client_id=b.client_id AND h.owner_eligible AND e.owner_eligible AND e.operation='record' AND e.decision_version=h.decision_version AND b.expires_at>now() AND b.session_version=s.session_version);
 
 -- name: CancelPendingRecoveryForSettings :execrows
 UPDATE recovery_requests SET state='canceled',canceled_at=now()
@@ -352,10 +389,11 @@ WHERE u.id=sqlc.arg(user_id) AND u.region=sqlc.arg(region) AND u.status='active'
 SELECT EXISTS (
  SELECT 1 FROM business_recovery_eligibility e
  JOIN account_token_bindings b ON b.token_id=e.token_id AND b.user_id=e.user_id AND b.region=e.region AND b.client_id=e.client_id
+ JOIN business_recovery_decision_heads h ON h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id AND h.token_id=e.token_id AND h.decision_version=e.decision_version AND h.owner_eligible
  JOIN account_security_state s ON s.user_id=b.user_id AND s.region=b.region
  JOIN users u ON u.id=s.user_id AND u.region=s.region AND u.status='active'
  WHERE e.token_id=sqlc.arg(token_id) AND e.client_id=sqlc.arg(client_id) AND e.region=sqlc.arg(region)
-  AND e.owner_eligible AND e.expires_at>now() AND b.expires_at>now()
+  AND e.owner_eligible AND e.operation='record' AND e.decision_version IS NOT NULL AND e.expires_at>now() AND b.expires_at>now()
   AND b.session_version=s.session_version AND s.business_protected
   AND (
    (s.recovery_policy='business_two_email' AND EXISTS (SELECT 1 FROM recovery_contacts p WHERE p.user_id=s.user_id AND p.region=s.region AND p.role='primary' AND p.active AND p.verified_at IS NOT NULL) AND EXISTS (SELECT 1 FROM recovery_contacts b WHERE b.user_id=s.user_id AND b.region=s.region AND b.role='backup' AND b.active AND b.verified_at IS NOT NULL))
