@@ -93,6 +93,7 @@ mgmt:
   # at a domain nobody owns.
   authorizeCompleteURL: https://auth.harborauth.com/authorize/complete
   registrationBaseURL: https://auth.harborauth.com
+  cloudRecoveryReturnURL: https://portal.harborauth.com/login
   image:
     digest: sha256:0cfb6d4e77fdf2b8e8c75fb7e42291463955623f4615c71c0b354370ab602c27
   replicaCount: 1

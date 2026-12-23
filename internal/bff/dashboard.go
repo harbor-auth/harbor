@@ -126,8 +126,8 @@ func (h *DashboardHandler) WithSignupReturnTo(sessions BFFSessionStore, allowlis
 }
 
 // WithCloudRecoveryReturnURL configures a trusted Cloud sign-in destination
-// for recovery settings opened from Cloud. Invalid or non-HTTPS values are
-// ignored so deployment configuration cannot introduce an open redirect.
+// for recovery settings. Invalid or non-HTTPS values are ignored so
+// deployment configuration cannot introduce an open redirect.
 func (h *DashboardHandler) WithCloudRecoveryReturnURL(raw string) *DashboardHandler {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
@@ -185,8 +185,8 @@ func (h *DashboardHandler) GetSecurityRecovery(w http.ResponseWriter, r *http.Re
 			}
 		}
 	}
-	if data.CloudReturnURL == "" && r.URL.Query().Get("from_cloud") == "1" && h.cloudRecoveryReturnURL != "" {
-		data.CloudReturnURL = "/signin?" + url.Values{"return_to": {h.cloudRecoveryReturnURL}}.Encode()
+	if data.CloudReturnURL == "" && h.cloudRecoveryReturnURL != "" {
+		data.CloudReturnURL = h.cloudRecoveryReturnURL
 	}
 	h.renderTemplate(w, r, "security_recovery.html", data)
 }
