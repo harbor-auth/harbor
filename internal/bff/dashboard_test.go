@@ -358,3 +358,34 @@ func TestDashboardSecurityRecoveryReturnLinkUsesOnlyValidatedSessionReturnTo(t *
 		t.Fatalf("unallowlisted return destination was rendered: %s", bad.Body.String())
 	}
 }
+
+func TestDashboardSecurityRecoveryCloudFallbackWhenSessionHasNoReturnTo(t *testing.T) {
+	sessions := NewInMemoryBFFSessionStore()
+	if err := sessions.Create(context.Background(), BFFSessionRecord{RequestID: "sess-cloud-empty", UserID: "user-a", SessionScope: SessionScopeFull, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestDashHandler(t, &fakeDashConsentStore{}, &fakeDashSessionStore{}, &fakeDashCredStore{}, nil).
+		WithSignupReturnTo(sessions, nil).
+		WithCloudRecoveryReturnURL("https://cloud.example/portal/signin")
+	req := fullScopeSignupRequestWithSession("/security/recovery?from_cloud=1", "user-a", "sess-cloud-empty")
+	rec := httptest.NewRecorder()
+	h.GetSecurityRecovery(rec, req)
+	want := `id="cloud-return" href="/signin?return_to=https%3A%2F%2Fcloud.example%2Fportal%2Fsignin"`
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("trusted Cloud fallback missing without session ReturnTo: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	ordinary := httptest.NewRecorder()
+	h.GetSecurityRecovery(ordinary, fullScopeSignupRequestWithSession("/security/recovery", "user-a", "sess-cloud-empty"))
+	if strings.Contains(ordinary.Body.String(), "Return to Harbor Cloud") {
+		t.Fatalf("Cloud fallback rendered without Cloud entry marker: %s", ordinary.Body.String())
+	}
+
+	invalid := newTestDashHandler(t, &fakeDashConsentStore{}, &fakeDashSessionStore{}, &fakeDashCredStore{}, nil).
+		WithCloudRecoveryReturnURL("http://cloud.example/unsafe")
+	bad := httptest.NewRecorder()
+	invalid.GetSecurityRecovery(bad, fullScopeSignupRequestWithSession("/security/recovery?from_cloud=1", "user-a", "sess-cloud-empty"))
+	if strings.Contains(bad.Body.String(), "Return to Harbor Cloud") {
+		t.Fatalf("non-HTTPS Cloud return destination was rendered: %s", bad.Body.String())
+	}
+}

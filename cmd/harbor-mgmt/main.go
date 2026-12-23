@@ -295,7 +295,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("configure dashboard handler: %w", err)
 	}
-	dashboardHandler.WithSignupReturnTo(bffStore, returnToAllowlist)
+	dashboardHandler.WithSignupReturnTo(bffStore, returnToAllowlist).WithCloudRecoveryReturnURL(os.Getenv("CLOUD_RECOVERY_RETURN_URL"))
 	signupHandler, err := bff.NewSignupHandler(dashboardTemplates, bffStore, auditRecorder, returnToAllowlist, logger)
 	if err != nil {
 		return fmt.Errorf("configure signup handler: %w", err)

@@ -69,10 +69,11 @@ type DashboardHandler struct {
 	appRevokes     *telemetry.Counter
 	sessionRevokes *telemetry.Counter
 
-	tmpl              *template.Template
-	logger            *slog.Logger
-	returnToSessions  BFFSessionStore
-	returnToAllowlist []string
+	tmpl                   *template.Template
+	logger                 *slog.Logger
+	returnToSessions       BFFSessionStore
+	returnToAllowlist      []string
+	cloudRecoveryReturnURL string
 }
 
 // NewDashboardHandler returns a handler ready to serve the privacy dashboard.
@@ -124,6 +125,20 @@ func (h *DashboardHandler) WithSignupReturnTo(sessions BFFSessionStore, allowlis
 	return h
 }
 
+// WithCloudRecoveryReturnURL configures a trusted Cloud sign-in destination
+// for recovery settings opened from Cloud. Invalid or non-HTTPS values are
+// ignored so deployment configuration cannot introduce an open redirect.
+func (h *DashboardHandler) WithCloudRecoveryReturnURL(raw string) *DashboardHandler {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return h
+	}
+	if safe, ok := ValidateReturnTo(raw, []string{u.Hostname()}); ok {
+		h.cloudRecoveryReturnURL = safe
+	}
+	return h
+}
+
 // Routes registers the dashboard routes on mux behind RequireFullScope.
 // All routes require the BFF session middleware to be active upstream.
 // Mutating POST routes are additionally protected by DashboardCSRF (second
@@ -169,6 +184,9 @@ func (h *DashboardHandler) GetSecurityRecovery(w http.ResponseWriter, r *http.Re
 				data.CloudReturnURL = "/signin?" + url.Values{"return_to": {safeReturnTo}}.Encode()
 			}
 		}
+	}
+	if data.CloudReturnURL == "" && r.URL.Query().Get("from_cloud") == "1" && h.cloudRecoveryReturnURL != "" {
+		data.CloudReturnURL = "/signin?" + url.Values{"return_to": {h.cloudRecoveryReturnURL}}.Encode()
 	}
 	h.renderTemplate(w, r, "security_recovery.html", data)
 }

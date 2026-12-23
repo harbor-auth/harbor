@@ -196,6 +196,10 @@ mgmt:
   authorizeCompleteURL: https://auth.example.com/authorize/complete
   # Public base URL returned by dynamic client registration.
   registrationBaseURL: https://auth.example.com
+  # Trusted Harbor Cloud sign-in destination used only when a Cloud-initiated
+  # recovery settings page has no session ReturnTo value. Leave empty for
+  # self-hosted deployments; must be an absolute HTTPS URL.
+  cloudRecoveryReturnURL: ""
   # Relay / BYO-domain configuration for DNS setup instructions.
   # mtaDomain is the regional MTA that receives inbound mail (MX record target).
   # relayDomain is the regional relay domain for SPF/DKIM records.
