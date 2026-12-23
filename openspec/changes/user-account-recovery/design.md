@@ -13,7 +13,14 @@ For the business client, pin protected recovery on the whole identity.
 Require a primary verified address and a tested spare key or confirmed
 offline codes. Business owners may instead verify a distinct second
 address and explicitly enable delayed two-email recovery. Cloud confirms
-owner eligibility server-side during owner setup or from membership.
+owner eligibility server-side from a verified, matching, unfinished signup
+draft for an account with no membership or from current owner membership.
+Keep this decision immutable per token. Use fresh OIDC after contact
+verification when an earlier token is ineligible, and again after the
+Core policy change advances the session version. Resume the same saved
+draft from the bound account. Validate identity before readiness. A valid
+unready account can save a draft and verify contact, while consent and
+completion require current readiness.
 Keep the enabled choice on the account. Adding a backup address alone
 cannot change recovery policy. Recommend an authenticator app at setup
 and after recovery with a visible **Maybe later** option. Skipping leaves
@@ -37,7 +44,9 @@ The cookie is accepted only by recovery endpoints. It creates no BFF login
 session and cannot authorize signup acknowledgement, factor management or
 OIDC. Existing signup and signed-in passkey flows keep their entry points.
 Keep signup setup gated until there is a usable policy and preserve its
-validated return destination. Limit the signup registration handoff to
+validated return destination. Skipping saved codes finishes eligible
+personal signup without issuing codes. Support later issuance in Security.
+Limit the signup registration handoff to
 pending accounts.
 Bind the recovery WebAuthn challenge to the request and reuse verification.
 In one transaction, check the active account, current policy, browser,

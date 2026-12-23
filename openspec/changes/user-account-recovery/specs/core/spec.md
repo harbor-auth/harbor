@@ -240,6 +240,28 @@ atomic and a consumed or unknown code MUST be rejected.
 **When** it is consumed a second time
 **Then** the second attempt is rejected and grants nothing
 
+### Requirement: Fresh eligibility and recovery readiness
+
+Cloud SHALL validate issuer, client, active state, expiry and bound subject
+before applying readiness. The exception allowing a genuine first-time signup
+to save its draft and verify its current contact before readiness SHALL apply
+only to an explicit unready result and SHALL give no tenant access.
+Cloud SHALL derive owner eligibility for a fresh
+token from a verified, matching, unfinished draft without membership or a
+current owner membership. A newer ineligible decision or an authenticated,
+deny-only invalidation of the prior bound approval SHALL supersede earlier
+setup approval. Core SHALL reject out-of-order decisions and recheck current
+eligibility before committing owner setup. After Core invalidates the old session, Cloud
+SHALL require fresh OIDC and resume the same draft from server-side state.
+Consent and tenant creation SHALL require current readiness. Existing
+tenant access SHALL separately require live membership.
+
+#### Scenario: A new owner resumes a verified draft
+
+- **Given** a new user has verified the contact for an unfinished draft
+- **When** the user completes owner protection and starts fresh Cloud sign-in
+- **Then** Cloud SHALL resume the same draft and create at most one organization after current readiness is confirmed
+
 ### Requirement: REQ-002 Fallback authenticators
 
 The system SHALL allow a user to register additional passkeys and a hardware
