@@ -1,7 +1,13 @@
-# Confirm recovery code replacement and guard signup completion
+# Core recovery security review
 
-1. Trace the existing recovery settings intent, saved-code persistence, signup acknowledgement, BFF session scope, and browser coverage.
-2. Add test-first coverage for staged rotation (codes remain usable until one new code is confirmed) and skip acknowledgement eligibility.
-3. Reuse the passkey-bound intent to store only salted hashes temporarily, then atomically consume one submitted new code, activate the remaining set, retire old codes, and advance versions.
-4. Restrict skip completion to a current eligible enrollment session with verified email recovery; ensure recovery-scoped and ineligible requests cannot refresh session scope or create rows.
-5. Update Security and signup UI to display codes once and require typed confirmation before finalizing; run focused persistence and browser tests plus repository checks.
+## Scope
+
+Review the assigned Core surfaces for recovery decision ordering and invalidation, locked commit rechecks, readiness and role separation, authenticator lifecycle, and signup/session boundaries. Focus on the MFA removal path called out by the operator.
+
+## Review steps
+
+1. Trace recovery eligibility/readiness, settings changes, factor state, and signup/session enforcement against the recovery OpenSpec and existing tests.
+2. Add regression coverage before changing any vulnerable behavior, including concurrent or transactional factor removal where feasible with the real local database.
+3. Make the smallest owning implementation fix, retaining all existing coverage and caller behavior for accounts without recovery protection.
+4. Run targeted Go tests and relevant integration/security tests; inspect API/OpenAPI route wiring and report exact evidence.
+5. Commit and push the task result without staging unrelated pre-existing screenshot changes.
