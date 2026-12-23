@@ -24,6 +24,9 @@ type Querier interface {
 	// the mail provider accepts the message; failures release it with backoff.
 	ClaimRecoveryMail(ctx context.Context, arg ClaimRecoveryMailParams) ([]RecoveryMailDelivery, error)
 	ClearStagedRecoverySettingsCodes(ctx context.Context, arg ClearStagedRecoverySettingsCodesParams) (int64, error)
+	// Activation and step-up share the replay ledger with account recovery, but
+	// they must work before a user opts into authenticator recovery.
+	ConsumeMFATOTPTimeStep(ctx context.Context, arg ConsumeMFATOTPTimeStepParams) (int64, error)
 	// Atomically marks a recovery code as used (only if unused). Returns the
 	// updated row if successful, or no rows if the code was already used.
 	// This is the core fail-closed operation: a code can only be consumed once.

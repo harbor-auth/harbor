@@ -21,7 +21,7 @@ type mfaQuerier interface {
 	CreateMFAFactor(ctx context.Context, arg db.CreateMFAFactorParams) (db.MfaFactor, error)
 	DeleteMFAFactor(ctx context.Context, id pgtype.UUID) error
 	MarkMFAFactorUsed(ctx context.Context, id pgtype.UUID) error
-	ConsumeRecoveryTOTPTimeStep(ctx context.Context, arg db.ConsumeRecoveryTOTPTimeStepParams) (int64, error)
+	ConsumeMFATOTPTimeStep(ctx context.Context, arg db.ConsumeMFATOTPTimeStepParams) (int64, error)
 }
 
 // DBStore implements Store backed by the sqlc queries over Postgres. It is safe
@@ -132,7 +132,7 @@ func (s *DBStore) ConsumeTOTPTimeStep(ctx context.Context, userID, factorID stri
 	if factor.UserID != userID || factor.Type != FactorTypeTOTP {
 		return false, ErrFactorNotFound
 	}
-	rows, err := s.q.ConsumeRecoveryTOTPTimeStep(ctx, db.ConsumeRecoveryTOTPTimeStepParams{
+	rows, err := s.q.ConsumeMFATOTPTimeStep(ctx, db.ConsumeMFATOTPTimeStepParams{
 		UserID: uid, Region: factor.Region, FactorID: fid, TimeStep: timeStep,
 	})
 	if err != nil {

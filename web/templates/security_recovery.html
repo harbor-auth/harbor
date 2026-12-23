@@ -104,12 +104,9 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
   var pendingCodeIntent="";
   document.getElementById("confirm-recovery-codes-button").addEventListener("click",async function(){var button=this;button.disabled=true;var statusBox=document.getElementById("account-recovery-code-status");try{var r=await request("/security/recovery/codes/confirm",{intent_id:pendingCodeIntent,code:document.getElementById("recovery-code-confirmation").value.trim()});if(!r.ok)throw Error();document.getElementById("confirm-recovery-codes").hidden=true;document.getElementById("account-recovery-code-list").replaceChildren();statusBox.textContent="Your new account recovery codes are ready. The code you entered was used for confirmation.";showCloudReturn();}catch(e){statusBox.textContent="That code could not be confirmed. Your current codes remain valid. Check the code or start again.";button.disabled=false;}});
   var authRecoveryPanel=document.getElementById("authenticator-recovery"), authRecoveryStatus=document.getElementById("authenticator-recovery-status"), authRecoveryButton=document.getElementById("enable-authenticator-recovery"), activeFactorId="";
-  function loadAuthenticatorRecovery(){return Promise.all([
-    fetch("/security/recovery/state",{credentials:"same-origin",cache:"no-store"}),
-    fetch("/mfa/factors",{credentials:"same-origin",cache:"no-store"})
-  ]).then(async function(responses){if(!responses[0].ok||!responses[1].ok)throw Error();return [await responses[0].json(),await responses[1].json()];}).then(function(data){
-    var state=data[0], factors=data[1].factors||[]; var active=factors.find(function(f){return f.type==="totp"&&f.used;});
-    activeFactorId=active?active.id:"";authRecoveryPanel.hidden=!active||state.authenticator_recovery_enabled;
+  function loadAuthenticatorRecovery(){return fetch("/security/recovery/state",{credentials:"same-origin",cache:"no-store"})
+    .then(function(response){if(!response.ok)throw Error();return response.json();}).then(function(state){
+    activeFactorId=state.authenticator_factor_id||"";authRecoveryPanel.hidden=!activeFactorId||state.authenticator_recovery_enabled;
     if(state.authenticator_recovery_enabled)authRecoveryStatus.textContent="Your authenticator is enabled for account recovery.";
   });}
   loadAuthenticatorRecovery().catch(function(){authRecoveryStatus.textContent="Authenticator recovery settings could not be loaded.";});

@@ -215,9 +215,7 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	api.WithOwnerRecovery(protocol).WithCallerSource(browserCaller{}).WithRecovery(identity.NewRecoveryManager(), nil, nil, nil).WithMFA(browserMFAFactors{
-		{ID: activeFactorID.String(), Type: mfa.FactorTypeTOTP, Used: true},
-	})
+	api.WithOwnerRecovery(protocol).WithCallerSource(browserCaller{}).WithRecovery(identity.NewRecoveryManager(), nil, nil, nil)
 	templates, err := web.ParseDashboardTemplates()
 	if err != nil {
 		t.Fatal(err)
@@ -319,6 +317,20 @@ func TestOwnerRecoveryBrowserIntegration(t *testing.T) {
 	if _, err = pool.Exec(ctx, "INSERT INTO mfa_factors (id,user_id,region,type,secret,used) VALUES ($1,$2,'EU','totp',decode('02','hex'),false)", pendingFactorID, uid); err != nil {
 		t.Fatal(err)
 	} // readiness and consent must count only a confirmed factor
+	mfaStore := mfa.NewDBStore(q)
+	for _, factorID := range []uuid.UUID{pendingFactorID, activeFactorID} {
+		if used, err := mfaStore.ConsumeTOTPTimeStep(ctx, enrolled.UserID, factorID.String(), 12345); err != nil || !used {
+			t.Fatalf("ordinary MFA should consume its first code before recovery opt-in: used=%v err=%v", used, err)
+		}
+		if used, err := mfaStore.ConsumeTOTPTimeStep(ctx, enrolled.UserID, factorID.String(), 12345); err != nil || used {
+			t.Fatalf("ordinary MFA should reject a replay: used=%v err=%v", used, err)
+		}
+	}
+	if rows, err := q.ConsumeRecoveryTOTPTimeStep(ctx, db.ConsumeRecoveryTOTPTimeStepParams{
+		UserID: uid, Region: "EU", FactorID: pgtype.UUID{Bytes: activeFactorID, Valid: true}, TimeStep: 12346,
+	}); err != nil || rows != 0 {
+		t.Fatalf("account recovery must still require explicit opt-in: rows=%d err=%v", rows, err)
+	}
 	privateDER, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		t.Fatal(err)
@@ -416,21 +428,6 @@ func recoveryChromeExecutable(t *testing.T) string {
 }
 
 type browserSignupMail struct{ code string }
-
-type browserMFAFactors []mfa.Factor
-
-func (browserMFAFactors) Enroll(context.Context, string) (*mfa.EnrollResult, error) {
-	return nil, mfa.ErrNotEnrolled
-}
-func (browserMFAFactors) Activate(context.Context, string, string) error { return mfa.ErrNotEnrolled }
-func (browserMFAFactors) Verify(context.Context, string, string) error   { return mfa.ErrNotEnrolled }
-func (browserMFAFactors) VerifyRecoveryCode(context.Context, string, string) error {
-	return mfa.ErrNotEnrolled
-}
-func (f browserMFAFactors) ListFactors(context.Context, string) ([]mfa.Factor, error) {
-	return []mfa.Factor(f), nil
-}
-func (browserMFAFactors) Disable(context.Context, string) error { return mfa.ErrNotEnrolled }
 
 func (m *browserSignupMail) SendCode(_ context.Context, _, code string) error {
 	m.code = code
