@@ -680,7 +680,7 @@ SELECT EXISTS (
    (s.recovery_policy='business_two_email' AND EXISTS (SELECT 1 FROM recovery_contacts p WHERE p.user_id=s.user_id AND p.region=s.region AND p.role='primary' AND p.active AND p.verified_at IS NOT NULL) AND EXISTS (SELECT 1 FROM recovery_contacts b WHERE b.user_id=s.user_id AND b.region=s.region AND b.role='backup' AND b.active AND b.verified_at IS NOT NULL))
    OR (SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')>=2
    OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
-   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type IN ('totp','recovery_code','hardware_key') AND NOT f.used)
+   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND NOT f.used)
   )
 )
 `
@@ -1335,11 +1335,12 @@ WITH binding AS MATERIALIZED (
  FOR UPDATE OF s
 ), decision AS (
  INSERT INTO business_recovery_eligibility(user_id,region,client_id,token_id,owner_eligible,expires_at,operation,decision_version)
- SELECT b.user_id,b.region,b.client_id,b.token_id,$4,b.expires_at,$5,$6
+ SELECT b.user_id,b.region,b.client_id,b.token_id,true,b.expires_at,'record',$4
  FROM binding b
- WHERE NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
-  WHERE h.user_id=b.user_id AND h.region=b.region AND h.client_id=b.client_id
-   AND h.decision_version>=$6)
+ WHERE $5::text='record' AND $6::boolean
+  AND NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
+   WHERE h.user_id=b.user_id AND h.region=b.region AND h.client_id=b.client_id
+    AND h.decision_version>=$4)
  ON CONFLICT(region,token_id) DO NOTHING
  RETURNING user_id,region,client_id,token_id,owner_eligible,operation,decision_version
 ), known AS (
@@ -1348,9 +1349,19 @@ WITH binding AS MATERIALIZED (
  UNION ALL
  SELECT e.user_id,e.region,e.client_id,e.token_id,e.owner_eligible,e.operation,e.decision_version
  FROM business_recovery_eligibility e JOIN binding b USING(user_id,region,client_id,token_id)
- WHERE e.operation=$5 AND e.owner_eligible=$4
-  AND e.decision_version=$6
+ WHERE e.operation=$5 AND e.owner_eligible=$6
+  AND e.decision_version=$4
   AND NOT EXISTS (SELECT 1 FROM decision)
+ UNION ALL
+ -- Withdrawal is represented only by the ordered head. Reuse the token-bound
+ -- immutable approval as authority, but never overwrite or replace that row.
+ SELECT e.user_id,e.region,e.client_id,e.token_id,false,'invalidate',$4::bigint
+ FROM business_recovery_eligibility e JOIN binding b USING(user_id,region,client_id,token_id)
+ WHERE $5::text='invalidate' AND NOT $6::boolean
+  AND e.operation='record' AND e.owner_eligible AND e.decision_version IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
+   WHERE h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+    AND h.decision_version>$4)
 ), accepted AS (
  INSERT INTO business_recovery_decision_heads(user_id,region,client_id,decision_version,token_id,owner_eligible)
  SELECT user_id,region,client_id,decision_version,token_id,owner_eligible FROM known
@@ -1370,9 +1381,9 @@ type RecordVersionedBusinessRecoveryDecisionParams struct {
 	TokenID         string `json:"token_id"`
 	ClientID        string `json:"client_id"`
 	Region          string `json:"region"`
-	OwnerEligible   bool   `json:"owner_eligible"`
-	Operation       string `json:"operation"`
 	DecisionVersion *int64 `json:"decision_version"`
+	Operation       string `json:"operation"`
+	OwnerEligible   bool   `json:"owner_eligible"`
 }
 
 func (q *Queries) RecordVersionedBusinessRecoveryDecision(ctx context.Context, arg RecordVersionedBusinessRecoveryDecisionParams) (*bool, error) {
@@ -1380,9 +1391,9 @@ func (q *Queries) RecordVersionedBusinessRecoveryDecision(ctx context.Context, a
 		arg.TokenID,
 		arg.ClientID,
 		arg.Region,
-		arg.OwnerEligible,
-		arg.Operation,
 		arg.DecisionVersion,
+		arg.Operation,
+		arg.OwnerEligible,
 	)
 	var accepted *bool
 	err := row.Scan(&accepted)

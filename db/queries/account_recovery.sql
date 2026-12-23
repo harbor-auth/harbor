@@ -270,11 +270,12 @@ WITH binding AS MATERIALIZED (
  FOR UPDATE OF s
 ), decision AS (
  INSERT INTO business_recovery_eligibility(user_id,region,client_id,token_id,owner_eligible,expires_at,operation,decision_version)
- SELECT b.user_id,b.region,b.client_id,b.token_id,sqlc.arg(owner_eligible),b.expires_at,sqlc.arg(operation),sqlc.arg(decision_version)
+ SELECT b.user_id,b.region,b.client_id,b.token_id,true,b.expires_at,'record',sqlc.arg(decision_version)
  FROM binding b
- WHERE NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
-  WHERE h.user_id=b.user_id AND h.region=b.region AND h.client_id=b.client_id
-   AND h.decision_version>=sqlc.arg(decision_version))
+ WHERE sqlc.arg(operation)::text='record' AND sqlc.arg(owner_eligible)::boolean
+  AND NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
+   WHERE h.user_id=b.user_id AND h.region=b.region AND h.client_id=b.client_id
+    AND h.decision_version>=sqlc.arg(decision_version))
  ON CONFLICT(region,token_id) DO NOTHING
  RETURNING user_id,region,client_id,token_id,owner_eligible,operation,decision_version
 ), known AS (
@@ -286,6 +287,16 @@ WITH binding AS MATERIALIZED (
  WHERE e.operation=sqlc.arg(operation) AND e.owner_eligible=sqlc.arg(owner_eligible)
   AND e.decision_version=sqlc.arg(decision_version)
   AND NOT EXISTS (SELECT 1 FROM decision)
+ UNION ALL
+ -- Withdrawal is represented only by the ordered head. Reuse the token-bound
+ -- immutable approval as authority, but never overwrite or replace that row.
+ SELECT e.user_id,e.region,e.client_id,e.token_id,false,'invalidate',sqlc.arg(decision_version)::bigint
+ FROM business_recovery_eligibility e JOIN binding b USING(user_id,region,client_id,token_id)
+ WHERE sqlc.arg(operation)::text='invalidate' AND NOT sqlc.arg(owner_eligible)::boolean
+  AND e.operation='record' AND e.owner_eligible AND e.decision_version IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM business_recovery_decision_heads h
+   WHERE h.user_id=e.user_id AND h.region=e.region AND h.client_id=e.client_id
+    AND h.decision_version>sqlc.arg(decision_version))
 ), accepted AS (
  INSERT INTO business_recovery_decision_heads(user_id,region,client_id,decision_version,token_id,owner_eligible)
  SELECT user_id,region,client_id,decision_version,token_id,owner_eligible FROM known
@@ -399,7 +410,7 @@ SELECT EXISTS (
    (s.recovery_policy='business_two_email' AND EXISTS (SELECT 1 FROM recovery_contacts p WHERE p.user_id=s.user_id AND p.region=s.region AND p.role='primary' AND p.active AND p.verified_at IS NOT NULL) AND EXISTS (SELECT 1 FROM recovery_contacts b WHERE b.user_id=s.user_id AND b.region=s.region AND b.role='backup' AND b.active AND b.verified_at IS NOT NULL))
    OR (SELECT count(*) FROM credentials c WHERE c.user_id=s.user_id AND c.region=s.region AND c.type='passkey')>=2
    OR EXISTS (SELECT 1 FROM recovery_codes c WHERE c.user_id=s.user_id AND c.used_at IS NULL)
-   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type IN ('totp','recovery_code','hardware_key') AND NOT f.used)
+   OR EXISTS (SELECT 1 FROM mfa_factors f WHERE f.user_id=s.user_id AND f.region=s.region AND f.type='totp' AND NOT f.used)
   )
 );
 
